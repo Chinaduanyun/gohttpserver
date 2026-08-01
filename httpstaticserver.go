@@ -559,7 +559,11 @@ func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	CompressToZip(w, realPath)
+	// An escaping symlink inside the tree would otherwise be archived as a
+	// symlink entry whose "content" is the outside target path.
+	CompressToZip(w, realPath, func(path string) bool {
+		return s.checkWithinRoot(path) != nil
+	})
 }
 
 func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
@@ -883,9 +887,15 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			results = results[:50]
 		}
 		for _, item := range results {
-			if filepath.HasPrefix(item.Path, requestPath) {
-				fileInfoMap[item.Path] = item.Info
+			if !filepath.HasPrefix(item.Path, requestPath) {
+				continue
 			}
+			if item.Info.Mode()&os.ModeSymlink != 0 {
+				if err := s.checkWithinRoot(filepath.Join(s.Root, item.Path)); err != nil {
+					continue
+				}
+			}
+			fileInfoMap[item.Path] = item.Info
 		}
 	} else {
 		infos, err := ioutil.ReadDir(realPath)

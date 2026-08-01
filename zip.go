@@ -81,7 +81,9 @@ func (z *Zip) Add(relpath, abspath string) error {
 	return err
 }
 
-func CompressToZip(w http.ResponseWriter, rootDir string) {
+// CompressToZip streams rootDir as a zip archive. skip, when non nil, is asked
+// about every entry; returning true leaves it out of the archive.
+func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string) bool) {
 	rootDir = filepath.Clean(rootDir)
 	zipFileName := filepath.Base(rootDir) + ".zip"
 
@@ -92,8 +94,17 @@ func CompressToZip(w http.ResponseWriter, rootDir string) {
 	defer zw.Close()
 
 	filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
 		zipPath := path[len(rootDir):]
 		if info.Name() == YAMLCONF { // ignore .ghs.yml for security
+			return nil
+		}
+		if skip != nil && skip(path) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		return zw.Add(zipPath, path)
