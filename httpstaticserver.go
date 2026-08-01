@@ -28,7 +28,12 @@ import (
 
 const YAMLCONF = ".ghs.yml"
 
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+// contentSecurityPolicy no longer needs 'unsafe-inline': every page served from
+// assets/ loads its JavaScript and CSS from separate files, and the values the
+// server injects (title, theme, plist link, ...) travel through data-*
+// attributes instead of an inline <script>. Dropping 'unsafe-inline' is what
+// makes the CSP an actual XSS mitigation rather than decoration.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
 
 type ApkInfo struct {
 	PackageName  string `json:"packageName"`
@@ -760,6 +765,9 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	log.Println("PlistURL:", plistUrl)
 	renderHTML(w, "assets/ipa-install.html", map[string]string{
+		// Prefix is needed so that the page can load its own assets when the
+		// server is mounted below a sub path (--prefix /files).
+		"Prefix":    s.Prefix,
 		"Name":      filepath.Base(path),
 		"PlistLink": plistUrl,
 	})
@@ -1245,6 +1253,8 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 	videoURL := combineURL(r, s.requestScheme(r), s.urlPath(path)).String()
 
 	renderHTML(w, "assets/video-player.html", map[string]any{
+		// Without Prefix the page's own css/js 404 under --prefix.
+		"Prefix":    s.Prefix,
 		"FileName":  fileName,
 		"VideoURL":  videoURL,
 		"Extension": extension,
