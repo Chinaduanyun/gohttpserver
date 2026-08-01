@@ -170,6 +170,15 @@ func (s *HTTPStaticServer) checkWithinRoot(path string) error {
 // request resolves outside the server root through a symlink.
 func (s *HTTPStaticServer) safeRealPath(w http.ResponseWriter, r *http.Request) (string, bool) {
 	realPath := s.getRealPath(r)
+	// Lexical containment check, always on (even with --follow-symlinks).
+	// It also covers the --prefix case: filepath.Rel(prefix, path) can produce
+	// a "../.." result when the request path does not actually start with the
+	// prefix, which would otherwise escape the root.
+	if !isPathWithin(realPath, s.Root) {
+		log.Printf("reject path %s: outside of root", strconv.Quote(realPath))
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return "", false
+	}
 	if err := s.checkWithinRoot(realPath); err != nil {
 		log.Printf("reject path %s: %v", strconv.Quote(realPath), err)
 		http.Error(w, "Forbidden", http.StatusForbidden)
@@ -241,13 +250,19 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	if !ok {
 		return
 	}
+	// Never allow wiping the served directory itself: a single DELETE / used to
+	// empty the whole root.
+	if filepath.Clean(realPath) == filepath.Clean(s.Root) {
+		http.Error(w, "Delete forbidden: cannot delete the root directory", http.StatusForbidden)
+		return
+	}
+
 	auth := s.readAccessConf(realPath)
 	if !auth.canDelete(req) {
 		http.Error(w, "Delete forbidden", http.StatusForbidden)
 		return
 	}
 
-	// TODO: path safe check
 	err := os.RemoveAll(realPath)
 	if err != nil {
 		pathErr, ok := err.(*os.PathError)
@@ -930,6 +945,12 @@ func renderHTML(w http.ResponseWriter, name string, v interface{}) {
 }
 
 func checkFilename(name string) error {
+	if name == "" {
+		return errors.New("Name should not be empty")
+	}
+	if name == "." || name == ".." {
+		return errors.New("Name should not be \".\" or \"..\"")
+	}
 	if strings.ContainsAny(name, "\\/:*<>|") {
 		return errors.New("Name should not contains \\/:*<>|")
 	}
