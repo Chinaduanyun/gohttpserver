@@ -139,6 +139,14 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --upload --max-upload-size 200MB
   ```
 
+- `--readonly` is a one-switch downgrade for temporary sharing: upload and
+  delete are forced off and **cannot** be re-enabled by a `.ghs.yml` token rule.
+  It takes priority over every other setting.
+
+  ```sh
+  $ gohttpserver --readonly
+  ```
+
 - CORS is **disabled by default**. Pass a comma separated allow-list to turn it
   on; `*` wildcards are not supported on purpose. When enabled, preflight
   `OPTIONS` requests go through HTTP basic auth like every other request.

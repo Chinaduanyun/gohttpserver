@@ -96,6 +96,9 @@ type HTTPStaticServer struct {
 	NoIndex          bool
 	MaxUploadSize    int64 // 0 means unlimited
 	FollowSymlinks   bool
+	// ReadOnly forces upload and delete off, overriding both the command line
+	// flags and any .ghs.yml in the tree.
+	ReadOnly bool
 	// XHeaders mirrors the --xheaders flag: only then are X-Forwarded-* headers
 	// trusted, because without a reverse proxy in front they are client input.
 	XHeaders bool
@@ -761,6 +764,9 @@ type AccessConf struct {
 	Delete       bool          `yaml:"delete" json:"delete"`
 	Users        []UserControl `yaml:"users" json:"-"`
 	AccessTables []AccessTable `yaml:"accessTables" json:"-"`
+	// ReadOnly comes from --readonly only. yaml:"-" makes sure a .ghs.yml can
+	// never turn it off again.
+	ReadOnly bool `yaml:"-" json:"-"`
 }
 
 // AuthInfo is the only authorization information ever sent to the browser:
@@ -831,6 +837,9 @@ func (c *AccessConf) findUserByToken(token string) *UserControl {
 }
 
 func (c *AccessConf) canDelete(r *http.Request) bool {
+	if c.ReadOnly {
+		return false
+	}
 	if rule := c.findUserByToken(requestToken(r)); rule != nil {
 		return rule.Delete
 	}
@@ -838,6 +847,9 @@ func (c *AccessConf) canDelete(r *http.Request) bool {
 }
 
 func (c *AccessConf) canUploadByToken(token string) bool {
+	if c.ReadOnly {
+		return false
+	}
 	if rule := c.findUserByToken(token); rule != nil {
 		return rule.Upload
 	}
@@ -1004,8 +1016,9 @@ func (s *HTTPStaticServer) findIndex(text string) []IndexFileItem {
 
 func (s *HTTPStaticServer) defaultAccessConf() AccessConf {
 	return AccessConf{
-		Upload: s.Upload,
-		Delete: s.Delete,
+		Upload:   s.Upload && !s.ReadOnly,
+		Delete:   s.Delete && !s.ReadOnly,
+		ReadOnly: s.ReadOnly,
 	}
 }
 

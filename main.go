@@ -53,6 +53,7 @@ type Configure struct {
 	MaxUploadSize    string `yaml:"max-upload-size"`
 	CORS             string `yaml:"cors"`
 	FollowSymlinks   bool   `yaml:"follow-symlinks"`
+	ReadOnly         bool   `yaml:"readonly"`
 }
 
 const (
@@ -178,6 +179,7 @@ func parseFlags() error {
 	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
 	kingpin.Flag("cors", "comma separated list of allowed CORS origins, eg https://a.com,https://b.com; empty (default) disables CORS entirely").StringVar(&gcfg.CORS)
 	kingpin.Flag("follow-symlinks", "follow symlinks that point outside the root directory (unsafe, default false)").BoolVar(&gcfg.FollowSymlinks)
+	kingpin.Flag("readonly", "force upload and delete off, overriding every other setting including .ghs.yml").BoolVar(&gcfg.ReadOnly)
 
 	kingpin.Parse() // first parse conf
 
@@ -287,8 +289,13 @@ func main() {
 	ss.Theme = gcfg.Theme
 	ss.Title = gcfg.Title
 	ss.GoogleTrackerID = gcfg.GoogleTrackerID
-	ss.Upload = gcfg.Upload
-	ss.Delete = gcfg.Delete
+	// --readonly wins over every other setting, including .ghs.yml.
+	ss.ReadOnly = gcfg.ReadOnly
+	ss.Upload = gcfg.Upload && !gcfg.ReadOnly
+	ss.Delete = gcfg.Delete && !gcfg.ReadOnly
+	if gcfg.ReadOnly {
+		log.Printf("readonly mode: upload and delete are disabled")
+	}
 	ss.DeepPathMaxDepth = gcfg.DeepPathMaxDepth
 	ss.FollowSymlinks = gcfg.FollowSymlinks
 	ss.XHeaders = gcfg.XHeaders
