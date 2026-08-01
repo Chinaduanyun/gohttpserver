@@ -216,10 +216,14 @@ func writeZipEntry(f *zip.File, fpath string, budget int64) (int64, error) {
 	defer rc.Close()
 
 	// Keep the archive mode but drop setuid/setgid/sticky and group/other write
-	// bits. Not every zip records a mode: entries written by eg python's
-	// ZipFile.writestr carry perm 0, and masking that would produce an
-	// unreadable 0000 (or, with a blanket |0600, a surprising owner-only 0600),
-	// so fall back to a plain 0644 instead.
+	// bits. Not every zip records a unix mode (DOS/Windows produced archives
+	// carry perm 0), and masking that would produce an unreadable 0000, so fall
+	// back to a plain 0644 instead.
+	//
+	// Archives that *do* record a mode keep it, deliberately - python's
+	// ZipFile.writestr() for instance stamps every entry 0600, and those files
+	// are meant to stay owner-only. The unzipping process is their owner, so its
+	// own read/write access is unaffected either way. See "已知限制" in README.
 	mode := f.Mode().Perm()
 	if mode == 0 {
 		mode = 0644
