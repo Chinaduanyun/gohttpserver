@@ -177,7 +177,23 @@ func (s *HTTPStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Referrer-Policy", "no-referrer")
 	header.Set("X-Frame-Options", "DENY")
+
+	// --prefix is stripped once, here, so that every route below can be written
+	// against prefix free paths. Without this the internal routes
+	// (/-/video-player/, /-/ipa/plist/, /-/ipa/link/) never matched when the
+	// server was mounted on a sub path, and silently fell through to the file
+	// handler as if "-/video-player/x.mp4" were a file name.
+	if s.Prefix != "" {
+		http.StripPrefix(s.Prefix, s.m).ServeHTTP(w, r)
+		return
+	}
 	s.m.ServeHTTP(w, r)
+}
+
+// urlPath turns an internal, prefix free path into one a browser can request,
+// ie it puts --prefix back on.
+func (s *HTTPStaticServer) urlPath(path string) string {
+	return s.Prefix + "/" + strings.TrimPrefix(path, "/")
 }
 
 // inlineContentExts are the extensions we are willing to let the browser render
@@ -270,18 +286,18 @@ func (s *HTTPStaticServer) relativeToRoot(path string) string {
 	return filepath.ToSlash(rel)
 }
 
-// Return real path with Seperator(/)
+// getRealPath maps the request path onto disk. The result uses "/" separators.
+//
+// ServeHTTP has already stripped --prefix, so the path is relative to the
+// served root. Clean() with a leading "/" collapses any "..", and safeRealPath
+// re-checks containment afterwards.
 func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 	path := mux.Vars(r)["path"]
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
 	path = filepath.Clean(path) // prevent .. for safe issues
-	relativePath, err := filepath.Rel(s.Prefix, path)
-	if err != nil {
-		relativePath = path
-	}
-	realPath := filepath.Join(s.Root, relativePath)
+	realPath := filepath.Join(s.Root, path)
 	return filepath.ToSlash(realPath)
 }
 
@@ -622,7 +638,9 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		Scheme: s.requestScheme(r),
 		Host:   r.Host,
 	}
-	data, err := generateDownloadPlist(baseURL, path, plinfo)
+	// The link has to go back through the reverse proxy, so it must carry
+	// --prefix.
+	data, err := generateDownloadPlist(baseURL, s.urlPath(path), plinfo)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -639,11 +657,11 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	var plistUrl string
 
 	if s.requestScheme(r) == "https" {
-		plistUrl = combineURL(r, "https", "/-/ipa/plist/"+path).String()
+		plistUrl = combineURL(r, "https", s.urlPath("-/ipa/plist/"+path)).String()
 	} else if s.PlistProxy != "" {
 		// Server-to-self fetch over plain http; the client facing scheme is
 		// already known to be http here.
-		httpPlistLink := "http://" + r.Host + "/-/ipa/plist/" + path
+		httpPlistLink := "http://" + r.Host + s.urlPath("-/ipa/plist/"+path)
 		url, err := s.genPlistLink(httpPlistLink)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -1130,7 +1148,7 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 	// Build the URL through net/url so that spaces, '#', '?' and non-ascii
 	// characters in the file name are escaped properly instead of being pasted
 	// in raw with fmt.Sprintf.
-	videoURL := combineURL(r, s.requestScheme(r), "/"+strings.TrimPrefix(path, "/")).String()
+	videoURL := combineURL(r, s.requestScheme(r), s.urlPath(path)).String()
 
 	renderHTML(w, "assets/video-player.html", map[string]any{
 		"FileName":  fileName,
