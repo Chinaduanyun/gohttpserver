@@ -209,6 +209,54 @@ func TestParseFlagsReadsConfigFile(t *testing.T) {
 	}
 }
 
+// google-tracker-id was removed from Configure (the Google Analytics injection
+// it fed is gone: the script has to be loaded from google-analytics.com, which
+// both breaks the "no external resources" rule and is blocked by the CSP).
+// Config files written for older versions still carry the key, so loading one
+// must keep working. yaml.v3 ignores unknown keys unless KnownFields is set,
+// and this test exists to make sure nobody turns that on by accident.
+func TestConfigFileWithRemovedKeysStillLoads(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "legacy.yml")
+	// Every key here is one a real pre-fork config could contain but the
+	// current Configure no longer has a field for.
+	body := `---
+addr: ":4321"
+title: "legacy config"
+google-tracker-id: "UA-11111111-1"
+openid-provider: "https://login.example.com"
+oauth2-proxy: "https://oauth.example.com"
+auth:
+  type: http
+  http:
+    - "alice:secret"
+  openid: "https://login.example.com"
+`
+	if err := os.WriteFile(conf, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := parseArgs([]string{"--conf", conf})
+	if err != nil {
+		t.Fatalf("a config file containing removed keys must still load, got: %v", err)
+	}
+	if cfg.Addr != ":4321" || cfg.Title != "legacy config" {
+		t.Errorf("known keys did not survive: addr=%q title=%q", cfg.Addr, cfg.Title)
+	}
+	if len(cfg.Auth.HTTP) != 1 || cfg.Auth.HTTP[0] != "alice:secret" {
+		t.Errorf("auth.http = %v, want [alice:secret]", cfg.Auth.HTTP)
+	}
+}
+
+// The flag itself is gone, so passing it now fails loudly instead of being
+// silently accepted as a no-op. Pinned so the behaviour is a deliberate choice
+// and shows up in the upgrade notes rather than being discovered in production.
+func TestRemovedGoogleTrackerFlagIsRejected(t *testing.T) {
+	if _, err := parseArgs([]string{"--google-tracker-id", "UA-1"}); err == nil {
+		t.Error("--google-tracker-id should be rejected as an unknown flag")
+	}
+}
+
 func TestCommandLineWinsOverConfigFile(t *testing.T) {
 	cfg, err := parseArgs([]string{"--conf", "testdata/config.yml", "--theme", "black", "--addr", ":9999"})
 	if err != nil {

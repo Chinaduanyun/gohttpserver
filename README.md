@@ -60,7 +60,9 @@ Android/iOS 安装包解析与二维码安装。
   「开了鉴权」其实是个假象；另外它的 session 密钥硬编码在开源代码里，
   任何人都能离线伪造身份绕过 `.ghs.yml` 的 per-user 授权。整套删除，
   认证只保留 Basic Auth
-- Google Analytics 默认上报（原来默认打到上游作者的统计账号）
+- Google Analytics 整套（含 `--google-tracker-id` / `google-tracker-id:` 选项）：
+  原来默认打到上游作者的统计账号，脚本又必须从 google-analytics.com 外部加载，
+  和「页面零外部资源 + 收紧后的 CSP」冲突。旧配置文件里留着这个键不影响启动，会被忽略
 - 默认的第三方 plistproxy（heroku 免费层早已停服）
 - 一批死代码：`res.go`、从未注册路由的 `hUnzip` / `hFileOrDirectory`、
   heroku 的 `Procfile` 等
@@ -147,7 +149,6 @@ gohttpserver -r /srv/pub --auth-type http --auth-http alice:secret
 | `--no-index` | 关 | 关掉后台搜索索引（大目录省 IO，代价是搜索失效） |
 | `--deep-path-max-depth <n>` | `5` | 单链子目录折叠显示的最大层数，`-1` = 不折叠 |
 | `-p`, `--plistproxy <url>` | 空（关） | ipa 安装用的 plist 代理，见下方警告 |
-| `--google-tracker-id <id>` | 空（关） | Google Analytics ID，**建议保持为空** |
 | `--debug` | 关 | 启动时打印解析后的完整配置 |
 | `--version` | — | 打印版本信息后退出 |
 
@@ -180,7 +181,6 @@ follow-symlinks: false
 no-index: false
 deep-path-max-depth: 5
 plistproxy: ""
-google-tracker-id: ""
 debug: false
 cert: ""
 key: ""
@@ -425,7 +425,6 @@ WantedBy=multi-user.target
 | `--delete` | 任何访客都能删文件。root 目录本身删不掉，但里面的东西可以被清空 |
 | `--cors` | 允许指定来源的网页跨域读你的目录列表和文件内容。个人自用基本用不到，保持关闭 |
 | `--follow-symlinks` | 关掉了「符号链接不许逃出 root」的保护。如果 root 目录内容不完全由你控制（比如它就是上传目录），等价于任意文件读取 |
-| `--google-tracker-id` | 把你私有文件站的访问情况上报给第三方 |
 | `--plistproxy` | 把你的服务器 URL 和文件路径 POST 给第三方服务。上游默认指向的那个 heroku 实例早已停服 |
 
 临时对外分享时，`--readonly` 是一键降权开关：上传和删除全关，且 `.ghs.yml`
@@ -554,11 +553,8 @@ Bootstrap 3 的老栈。
 - 搜索索引每 10 分钟对整个 root 做一次全量遍历；root 很大的话是持续的磁盘压力，
   介意就加 `--no-index`
 - `.ghs.yml` 每次请求都会从当前目录逐层读到 root，没有缓存
-- 前端依赖是 2016 年前后的版本（jQuery 3.1、Bootstrap 3.3、Vue 1.0、
-  Underscore 1.8、moment 等），有已知 CVE，尚未升级
-- `--prefix` 下，ipa 安装页（`assets/ipa-install.html`）和
-  `assets/js/index.js` 里还有几处写死的 `/-/assets/`、`/-/ipa/link`、
-  `/-/sysinfo`，没带前缀，会 404
+- 前端只在 Firefox 与 Chromium 上做过真实浏览器验证，Safari / WebKit 没测过
+- 大目录（几千个文件）的分批渲染只做了设计，没做过压测
 - 上游 `/-/unzip/...`（从 zip 里直接取单个文件）的路由从来没注册过，
   本 fork 已把对应的死代码删掉
 - 上传 zip 自动解压时，解出来的文件权限**照抄 zip 条目里记录的权限**。

@@ -693,11 +693,48 @@
     return String(raw).trim();   // relative URL or fragment
   }
 
+  /* Browsers evaluate style="..." even inside the inert document DOMParser
+   * builds, and our CSP has no 'unsafe-inline' in style-src, so every such
+   * attribute costs one "Refused to apply inline style" console error. A README
+   * with a markdown table is enough to trigger it: showdown emits
+   * style="text-align:center" on every aligned <th>/<td>, and the task list
+   * extension puts one on each checkbox. The attributes are dropped by the
+   * allow-list below anyway, so rename them before the parser ever sees them.
+   *
+   * This is a console-noise filter, NOT a security boundary. The scan only
+   * rewrites inside element tags (so `style=` shown as text in a code block
+   * survives), and if it ever misses one the allow-list still removes it. */
+  function neutralizeStyleAttrs(html) {
+    var s = String(html);
+    var out = '';
+    var i = 0;
+    while (i < s.length) {
+      var lt = s.indexOf('<', i);
+      if (lt === -1) { out += s.slice(i); break; }
+      out += s.slice(i, lt);
+      if (!/^<\/?[a-zA-Z]/.test(s.substr(lt, 3))) { out += '<'; i = lt + 1; continue; }
+      // Walk to the tag's closing '>', honouring quoted attribute values so a
+      // value like title="a > b" does not cut the tag short.
+      var j = lt + 1;
+      var quote = '';
+      for (; j < s.length; j++) {
+        var ch = s.charAt(j);
+        if (quote) { if (ch === quote) { quote = ''; } continue; }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '>') { break; }
+      }
+      if (j >= s.length) { out += s.slice(lt); break; }   // unterminated tag
+      out += s.slice(lt, j + 1).replace(/(\s)style(\s*=)/gi, '$1data-stripped-style$2');
+      i = j + 1;
+    }
+    return out;
+  }
+
   /* Defence in depth for the README preview: showdown output is parsed into a
    * detached document and rebuilt from an allow-list, so script/iframe/on*
    * handlers and javascript: URLs can never reach the live DOM. */
   function sanitizeHTML(html) {
-    var doc = new DOMParser().parseFromString(String(html), 'text/html');
+    var doc = new DOMParser().parseFromString(neutralizeStyleAttrs(html), 'text/html');
     var doomed = [];
     var walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT, null);
     var node;

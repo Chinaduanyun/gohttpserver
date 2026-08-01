@@ -26,22 +26,21 @@ import (
 )
 
 type Configure struct {
-	Conf            string `yaml:"-"`
-	Addr            string `yaml:"addr"`
-	Port            int    `yaml:"port"`
-	Root            string `yaml:"root"`
-	Prefix          string `yaml:"prefix"`
-	Cert            string `yaml:"cert"`
-	Key             string `yaml:"key"`
-	Theme           string `yaml:"theme"`
-	XHeaders        bool   `yaml:"xheaders"`
-	Upload          bool   `yaml:"upload"`
-	Delete          bool   `yaml:"delete"`
-	PlistProxy      string `yaml:"plistproxy"`
-	Title           string `yaml:"title"`
-	Debug           bool   `yaml:"debug"`
-	GoogleTrackerID string `yaml:"google-tracker-id"`
-	Auth            struct {
+	Conf       string `yaml:"-"`
+	Addr       string `yaml:"addr"`
+	Port       int    `yaml:"port"`
+	Root       string `yaml:"root"`
+	Prefix     string `yaml:"prefix"`
+	Cert       string `yaml:"cert"`
+	Key        string `yaml:"key"`
+	Theme      string `yaml:"theme"`
+	XHeaders   bool   `yaml:"xheaders"`
+	Upload     bool   `yaml:"upload"`
+	Delete     bool   `yaml:"delete"`
+	PlistProxy string `yaml:"plistproxy"`
+	Title      string `yaml:"title"`
+	Debug      bool   `yaml:"debug"`
+	Auth       struct {
 		Type string   `yaml:"type"` // http
 		HTTP []string `yaml:"http"`
 	} `yaml:"auth"`
@@ -268,12 +267,10 @@ func defaultConfigure() Configure {
 	cfg.Port = 8000
 	cfg.Addr = ""
 	cfg.Theme = "black"
-	// Both of these default to empty on purpose. Upstream used to default to the
-	// original author's Google Analytics account and to a long dead heroku
-	// plistproxy instance, i.e. a private file server would report its traffic
-	// and leak its URLs/file paths to third parties out of the box.
+	// Empty on purpose: upstream defaulted to a long dead heroku plistproxy
+	// instance, i.e. a private file server would leak its URLs and file paths
+	// to a third party out of the box.
 	cfg.PlistProxy = ""
-	cfg.GoogleTrackerID = ""
 	cfg.Title = "Go HTTP File Server"
 	cfg.DeepPathMaxDepth = 5
 	cfg.NoIndex = false
@@ -306,7 +303,6 @@ func newFlagSet(cfg *Configure, authHTTP *stringsFlag, showVersion *bool) *flag.
 	fs.StringVar(&cfg.PlistProxy, "plistproxy", cfg.PlistProxy, "plist proxy when server is not https, empty (default) disables it")
 	fs.StringVar(&cfg.PlistProxy, "p", cfg.PlistProxy, "shorthand for --plistproxy")
 	fs.StringVar(&cfg.Title, "title", cfg.Title, "server title")
-	fs.StringVar(&cfg.GoogleTrackerID, "google-tracker-id", cfg.GoogleTrackerID, "Google Analytics tracker id, empty (default) disables it")
 	fs.IntVar(&cfg.DeepPathMaxDepth, "deep-path-max-depth", cfg.DeepPathMaxDepth, "set to -1 to not combine dirs")
 	fs.BoolVar(&cfg.NoIndex, "no-index", cfg.NoIndex, "disable indexing")
 	fs.StringVar(&cfg.MaxUploadSize, "max-upload-size", cfg.MaxUploadSize, "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited")
@@ -545,7 +541,6 @@ func main() {
 	ss.Prefix = gcfg.Prefix
 	ss.Theme = gcfg.Theme
 	ss.Title = gcfg.Title
-	ss.GoogleTrackerID = gcfg.GoogleTrackerID
 	// --readonly wins over every other setting, including .ghs.yml.
 	ss.ReadOnly = gcfg.ReadOnly
 	ss.Upload = gcfg.Upload && !gcfg.ReadOnly
