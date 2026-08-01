@@ -1,0 +1,496 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// ---------------------------------------------------------------------------
+// P0-1: Zip Slip
+// ---------------------------------------------------------------------------
+
+func writeZip(t *testing.T, path string, entries []zipEntry) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	zw := zip.NewWriter(f)
+	for _, e := range entries {
+		method := zip.Deflate
+		if e.store {
+			method = zip.Store // much cheaper, used by the entry-count test
+		}
+		hdr := &zip.FileHeader{Name: e.name, Method: method}
+		hdr.SetMode(e.mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type zipEntry struct {
+	name  string
+	body  string
+	mode  os.FileMode
+	store bool
+}
+
+// TestUnzipFileRejectsEscapingEntries is the regression test for the Zip Slip
+// vulnerability: uploading a zip containing "../../x" used to write files
+// anywhere the process could write, which is equivalent to remote code
+// execution once it reaches ~/.ssh/authorized_keys or a systemd unit.
+func TestUnzipFileRejectsEscapingEntries(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+
+	dest := filepath.Join(base, "root", "sub")
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	zipPath := filepath.Join(t.TempDir(), "evil.zip")
+	writeZip(t, zipPath, []zipEntry{
+		{name: "ok.txt", body: "harmless", mode: 0644},
+		{name: "../escaped-one.txt", body: "zip slip", mode: 0644},
+		{name: `..\escaped-win.txt`, body: "zip slip", mode: 0644},
+		{name: "../../escaped-two.txt", body: "zip slip", mode: 0644},
+		{name: "nested/../../escaped-three.txt", body: "zip slip", mode: 0644},
+		{name: filepath.Join(outside, "absolute.txt"), body: "zip slip", mode: 0644},
+		{name: "link.txt", body: "/etc/passwd", mode: os.ModeSymlink | 0777},
+	})
+
+	if err := unzipFile(zipPath, dest); err != nil {
+		t.Fatalf("unzipFile returned error: %v", err)
+	}
+
+	// The harmless entry must still be extracted.
+	if got, err := os.ReadFile(filepath.Join(dest, "ok.txt")); err != nil || string(got) != "harmless" {
+		t.Fatalf("legit entry not extracted: %q, err=%v", got, err)
+	}
+
+	// Nothing may have been created outside dest.
+	mustNotExist := []string{
+		filepath.Join(base, "root", "escaped-one.txt"),
+		filepath.Join(base, "root", "escaped-win.txt"),
+		filepath.Join(base, "escaped-two.txt"),
+		filepath.Join(base, "escaped-three.txt"),
+		filepath.Join(outside, "absolute.txt"),
+	}
+	for _, p := range mustNotExist {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("zip slip: %s was created outside the destination", p)
+		}
+	}
+
+	// The whole tree below dest must contain no symlink and no escaping name.
+	err := filepath.Walk(dest, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Errorf("symlink entry was materialized: %s", path)
+		}
+		if strings.Contains(info.Name(), "escaped") {
+			t.Errorf("escaping entry landed inside dest: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sanity: the parent directories gained nothing but our own tree.
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "root" {
+		t.Errorf("unexpected entries next to the destination: %v", entries)
+	}
+}
+
+func TestUnzipFileRejectsTooManyEntries(t *testing.T) {
+	dest := t.TempDir()
+	zipPath := filepath.Join(t.TempDir(), "bomb.zip")
+
+	entries := make([]zipEntry, 0, maxUnzipEntries+1)
+	for i := 0; i <= maxUnzipEntries; i++ {
+		entries = append(entries, zipEntry{name: "f" + itoa(i), body: "x", mode: 0644, store: true})
+	}
+	writeZip(t, zipPath, entries)
+
+	if err := unzipFile(zipPath, dest); err == nil {
+		t.Fatal("expected unzipFile to reject an archive with too many entries")
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	pos := len(buf)
+	for i > 0 {
+		pos--
+		buf[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(buf[pos:])
+}
+
+// ---------------------------------------------------------------------------
+// P0-2: .ghs.yml upload token leaked to anonymous visitors
+// ---------------------------------------------------------------------------
+
+const testToken = "SUPER_SECRET_UPLOAD_TOKEN"
+
+func newServerWithToken(t *testing.T) (*HTTPStaticServer, string) {
+	t.Helper()
+	root := t.TempDir()
+	conf := "upload: false\ndelete: false\nusers:\n- token: " + testToken + "\n  upload: true\n  delete: true\n"
+	if err := os.WriteFile(filepath.Join(root, YAMLCONF), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return NewHTTPStaticServer(root, true), root
+}
+
+func TestJSONListDoesNotLeakAccessConf(t *testing.T) {
+	s, _ := newServerWithToken(t)
+
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/?json=true", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+
+	body := recorder.Body.String()
+	if strings.Contains(body, testToken) {
+		t.Fatalf("upload token leaked in directory listing: %s", body)
+	}
+
+	var payload struct {
+		Files []map[string]interface{} `json:"files"`
+		Auth  map[string]interface{}   `json:"auth"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Auth) != 2 {
+		t.Fatalf("auth must expose exactly {upload, delete}, got %v", payload.Auth)
+	}
+	for _, key := range []string{"upload", "delete"} {
+		if _, ok := payload.Auth[key]; !ok {
+			t.Fatalf("auth is missing %q: %v", key, payload.Auth)
+		}
+	}
+	for _, f := range payload.Files {
+		if f["name"] == YAMLCONF {
+			t.Fatalf("%s must not be listed", YAMLCONF)
+		}
+	}
+}
+
+func TestGhsConfIsNotReadableViaOpInfo(t *testing.T) {
+	s, _ := newServerWithToken(t)
+
+	for _, target := range []string{"/" + YAMLCONF, "/" + YAMLCONF + "?op=info", "/" + YAMLCONF + "?raw=true"} {
+		recorder := httptest.NewRecorder()
+		s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403 (body: %s)", target, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Token transport: header yes, request body yes, query string no
+// ---------------------------------------------------------------------------
+
+func multipartBody(t *testing.T, fields map[string]string, fileName, content string) (string, io.Reader) {
+	t.Helper()
+	buf := bytes.NewBuffer(nil)
+	mw := multipart.NewWriter(buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fileName != "" {
+		fw, err := mw.CreateFormFile("file", fileName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return mw.FormDataContentType(), buf
+}
+
+func TestUploadTokenIsNotAcceptedFromQueryString(t *testing.T) {
+	s, root := newServerWithToken(t)
+
+	// Query string token: rejected (it would otherwise end up in access logs).
+	ctype, body := multipartBody(t, nil, "viaquery.txt", "hello")
+	req := httptest.NewRequest(http.MethodPost, "/?token="+testToken, body)
+	req.Header.Set("Content-Type", ctype)
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusForbidden {
+		t.Errorf("upload with ?token= = %d, want 403", recorder.Code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "viaquery.txt")); err == nil {
+		t.Error("upload with a query string token must not create a file")
+	}
+
+	// Header token: accepted.
+	ctype, body = multipartBody(t, nil, "viaheader.txt", "hello")
+	req = httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	req.Header.Set(uploadTokenHeader, testToken)
+	recorder = httptest.NewRecorder()
+	s.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("upload with %s = %d, want 200 (body: %s)", uploadTokenHeader, recorder.Code, recorder.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "viaheader.txt")); err != nil {
+		t.Errorf("upload with a header token should have created the file: %v", err)
+	}
+
+	// The success response must not disclose the server's absolute path.
+	var resp map[string]interface{}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if dest, _ := resp["destination"].(string); dest != "viaheader.txt" {
+		t.Errorf("destination = %q, want a path relative to root", dest)
+	}
+}
+
+func TestReadOnlyOverridesGhsConfToken(t *testing.T) {
+	s, root := newServerWithToken(t)
+	s.ReadOnly = true
+
+	ctype, body := multipartBody(t, nil, "nope.txt", "hello")
+	req := httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	req.Header.Set(uploadTokenHeader, testToken)
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("upload in readonly mode = %d, want 403", recorder.Code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "nope.txt")); err == nil {
+		t.Error("readonly mode must not create files")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1: upload size limit
+// ---------------------------------------------------------------------------
+
+func TestUploadOverMaxSizeReturns413(t *testing.T) {
+	root := t.TempDir()
+	s := NewHTTPStaticServer(root, true)
+	s.Upload = true
+	s.MaxUploadSize = 1024
+
+	ctype, body := multipartBody(t, nil, "big.bin", strings.Repeat("A", 8192))
+	req := httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized upload = %d, want 413 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "big.bin")); err == nil {
+		t.Error("oversized upload must not create a file")
+	}
+
+	// A small upload still works.
+	ctype, body = multipartBody(t, nil, "small.bin", "tiny")
+	req = httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	recorder = httptest.NewRecorder()
+	s.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("small upload = %d, want 200 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1: path traversal and symlink escape
+// ---------------------------------------------------------------------------
+
+func TestPathTraversalIsBlocked(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("top secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	targets := []string{
+		"/..%2f..%2fsecret.txt",
+		"/../secret.txt",
+		"/sub/../../secret.txt",
+	}
+	for _, target := range targets {
+		recorder := httptest.NewRecorder()
+		s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code == http.StatusOK && strings.Contains(recorder.Body.String(), "top secret") {
+			t.Errorf("GET %s leaked a file outside root", target)
+		}
+	}
+}
+
+func TestSymlinkEscapeIsBlocked(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "outdir")); err != nil {
+		t.Fatal(err)
+	}
+	// An internal symlink stays usable.
+	if err := os.WriteFile(filepath.Join(root, "inside.txt"), []byte("fine"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "inside.txt"), filepath.Join(root, "innerlink.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewHTTPStaticServer(root, true)
+
+	for _, target := range []string{"/leak.txt", "/outdir/?json=true", "/outdir/secret.txt"} {
+		recorder := httptest.NewRecorder()
+		s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403 (body: %s)", target, recorder.Code, recorder.Body.String())
+		}
+		if strings.Contains(recorder.Body.String(), "top secret") {
+			t.Errorf("GET %s leaked the file content", target)
+		}
+	}
+
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/innerlink.txt", nil))
+	if recorder.Code != http.StatusOK {
+		t.Errorf("an internal symlink should still be served, got %d", recorder.Code)
+	}
+
+	// Escaping symlinks must not even show up in the listing.
+	recorder = httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/?json=true", nil))
+	body := recorder.Body.String()
+	if strings.Contains(body, "leak.txt") || strings.Contains(body, "outdir") {
+		t.Errorf("escaping symlinks must be hidden from the listing: %s", body)
+	}
+	if !strings.Contains(body, "innerlink.txt") {
+		t.Errorf("internal symlink disappeared from the listing: %s", body)
+	}
+
+	// With --follow-symlinks the old behaviour is available again.
+	s.FollowSymlinks = true
+	recorder = httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/leak.txt", nil))
+	if recorder.Code != http.StatusOK {
+		t.Errorf("--follow-symlinks should allow the read, got %d", recorder.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1: deleting the root itself
+// ---------------------------------------------------------------------------
+
+func TestDeleteRootIsForbidden(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+	s.Delete = true
+
+	for _, target := range []string{"/", ""} {
+		recorder := httptest.NewRecorder()
+		s.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/"+strings.TrimPrefix(target, "/"), nil))
+		if recorder.Code != http.StatusForbidden {
+			t.Errorf("DELETE %q = %d, want 403", target, recorder.Code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep.txt")); err != nil {
+		t.Fatalf("root content was destroyed: %v", err)
+	}
+
+	// Deleting a file inside root still works.
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "/keep.txt", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("DELETE /keep.txt = %d, want 200", recorder.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Response headers
+// ---------------------------------------------------------------------------
+
+func TestSecurityHeadersAndDisposition(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "page.html"), []byte("<script>alert(1)</script>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "photo.png"), []byte("not really a png"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/page.html", nil))
+	for header, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+		"X-Frame-Options":        "DENY",
+	} {
+		if got := recorder.Header().Get(header); got != want {
+			t.Errorf("%s = %q, want %q", header, got, want)
+		}
+	}
+	if cd := recorder.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Errorf("uploaded html must be forced to download, Content-Disposition = %q", cd)
+	}
+
+	recorder = httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/photo.png", nil))
+	if cd := recorder.Header().Get("Content-Disposition"); cd != "" {
+		t.Errorf("images should stay inline, Content-Disposition = %q", cd)
+	}
+}
