@@ -21,7 +21,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
 	"gopkg.in/yaml.v3"
 )
@@ -134,9 +133,60 @@ func (w *statusResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// clientIPFromHeaders extracts the originating client IP from the proxy
+// headers, or "" when there is nothing trustworthy to use.
+//
+// X-Forwarded-For is a chain "client, proxy1, proxy2"; the left-most entry is
+// the original client. Some proxies append a port, so both "1.2.3.4" and
+// "1.2.3.4:5678" / "[::1]:5678" are accepted. Anything net.ParseIP cannot make
+// sense of is ignored, so that a hand-crafted header cannot inject arbitrary
+// text into the access log.
+func clientIPFromHeaders(r *http.Request) string {
+	for _, header := range []string{"X-Forwarded-For", "X-Real-IP"} {
+		v := r.Header.Get(header)
+		if v == "" {
+			continue
+		}
+		candidate := strings.TrimSpace(strings.Split(v, ",")[0])
+		if ip := net.ParseIP(candidate); ip != nil {
+			return ip.String()
+		}
+		// Retry as host:port, which is what some proxies emit.
+		if host, _, err := net.SplitHostPort(candidate); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
+// proxyHeaders rewrites RemoteAddr to the real client IP taken from
+// X-Forwarded-For / X-Real-IP, so that the access log records the client rather
+// than the reverse proxy. Installed only when --xheaders is on.
+//
+// It replaces gorilla/handlers.ProxyHeaders: that whole module (plus its
+// felixge/httpsnoop dependency) was pulled in for this one function, and the
+// scheme half of its job is already done by HTTPStaticServer.requestScheme.
+//
+// The result keeps the host:port shape (net.JoinHostPort also brackets IPv6),
+// because remoteIP and anything else downstream calls net.SplitHostPort on it.
+func proxyHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ip := clientIPFromHeaders(r); ip != "" {
+			port := "0" // the client's source port is unknowable behind a proxy
+			if _, p, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				port = p
+			}
+			r.RemoteAddr = net.JoinHostPort(ip, port)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // remoteIP is the client address as this process sees it. With --xheaders,
-// handlers.ProxyHeaders has already rewritten RemoteAddr to the address taken
-// from X-Forwarded-For / X-Real-IP.
+// proxyHeaders has already rewritten RemoteAddr to the address taken from
+// X-Forwarded-For / X-Real-IP.
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -544,7 +594,7 @@ func main() {
 	}
 
 	if gcfg.XHeaders {
-		hdlr = handlers.ProxyHeaders(hdlr)
+		hdlr = proxyHeaders(hdlr)
 	}
 
 	mainRouter := mux.NewRouter()

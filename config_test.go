@@ -401,3 +401,136 @@ func TestMultiBasicAuthMalformedHeader(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// --xheaders / proxyHeaders
+// ---------------------------------------------------------------------------
+
+// proxyHeaders replaced gorilla/handlers.ProxyHeaders. RemoteAddr has to keep
+// its host:port shape, because remoteIP (and therefore the access log) runs
+// net.SplitHostPort on it.
+func TestProxyHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headers    map[string]string
+		remoteAddr string
+		wantAddr   string
+		wantIP     string
+	}{
+		{
+			name:       "single X-Forwarded-For",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "X-Forwarded-For chain uses the left-most entry",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7, 10.0.0.2, 10.0.0.3"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "IPv6 is bracketed so SplitHostPort still works",
+			headers:    map[string]string{"X-Forwarded-For": "2001:db8::1, 10.0.0.2"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "[2001:db8::1]:34567",
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:       "X-Forwarded-For entry carrying a port",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7:1234"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "IPv6 entry carrying a port",
+			headers:    map[string]string{"X-Forwarded-For": "[2001:db8::1]:1234"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "[2001:db8::1]:34567",
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:       "X-Real-IP is the fallback",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.9"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.9:34567",
+			wantIP:     "203.0.113.9",
+		},
+		{
+			name: "a garbage X-Forwarded-For falls through to X-Real-IP",
+			headers: map[string]string{
+				"X-Forwarded-For": "not-an-ip",
+				"X-Real-IP":       "203.0.113.9",
+			},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.9:34567",
+			wantIP:     "203.0.113.9",
+		},
+		{
+			name: "garbage everywhere is ignored, RemoteAddr untouched",
+			headers: map[string]string{
+				"X-Forwarded-For": "evil\nlog line, 10.0.0.2",
+				"X-Real-IP":       "; rm -rf /",
+			},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "10.0.0.1:34567",
+			wantIP:     "10.0.0.1",
+		},
+		{
+			name:       "no proxy headers at all",
+			headers:    nil,
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "10.0.0.1:34567",
+			wantIP:     "10.0.0.1",
+		},
+		{
+			name:       "RemoteAddr without a port still ends up parsable",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			remoteAddr: "@",
+			wantAddr:   "203.0.113.7:0",
+			wantIP:     "203.0.113.7",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAddr, gotIP string
+			handler := proxyHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAddr, gotIP = r.RemoteAddr, remoteIP(r)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			if gotAddr != tc.wantAddr {
+				t.Errorf("RemoteAddr = %q, want %q", gotAddr, tc.wantAddr)
+			}
+			if gotIP != tc.wantIP {
+				t.Errorf("remoteIP = %q, want %q", gotIP, tc.wantIP)
+			}
+		})
+	}
+}
+
+// Without --xheaders the middleware is not installed at all, so a forged
+// X-Forwarded-For cannot rewrite anything.
+func TestProxyHeadersNotInstalledWithoutXHeaders(t *testing.T) {
+	var gotIP string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIP = remoteIP(r)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.1:34567"
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if gotIP != "10.0.0.1" {
+		t.Errorf("remoteIP = %q, want the real peer 10.0.0.1", gotIP)
+	}
+}
