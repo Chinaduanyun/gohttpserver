@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net"
 	"net/http"
@@ -186,7 +185,7 @@ func versionMessage() string {
   Built:          {{.Built}}
   Site:           {{.Site}}`))
 	buf := bytes.NewBuffer(nil)
-	t.Execute(buf, map[string]interface{}{
+	t.Execute(buf, map[string]any{
 		"Version":   VERSION,
 		"GoVersion": runtime.Version(),
 		"OSArch":    runtime.GOOS + "/" + runtime.GOARCH,
@@ -301,7 +300,7 @@ func parseArgs(args []string) (*Configure, error) {
 	}
 
 	if cfg.Conf != "" {
-		ymlData, err := ioutil.ReadFile(cfg.Conf)
+		ymlData, err := os.ReadFile(cfg.Conf)
 		if err != nil {
 			return nil, err
 		}
@@ -496,7 +495,7 @@ func main() {
 
 	router.PathPrefix("/-/assets/").Handler(http.StripPrefix(gcfg.Prefix+"/-/", http.FileServer(Assets)))
 	router.HandleFunc("/-/sysinfo", func(w http.ResponseWriter, r *http.Request) {
-		data, _ := json.Marshal(map[string]interface{}{
+		data, _ := json.Marshal(map[string]any{
 			"version": VERSION,
 		})
 		w.Header().Set("Content-Type", "application/json")

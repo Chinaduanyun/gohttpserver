@@ -59,3 +59,41 @@ func TestIsPathWithin(t *testing.T) {
 		}
 	}
 }
+
+func TestPathHasPrefix(t *testing.T) {
+	tests := []struct {
+		p    string
+		dir  string
+		want bool
+	}{
+		{"a/b.txt", "", true}, // empty dir means the root
+		{"a/b.txt", "a", true},
+		{"a", "a", true},
+		{"ab/c.txt", "a", false}, // the whole point: not a plain string prefix
+		{"a.txt", "a", false},
+		{"a/b/c.txt", "a/b", true},
+		{"/a/b.txt", "/a", true},
+		{"b/a.txt", "a", false},
+	}
+	for _, tc := range tests {
+		if got := pathHasPrefix(tc.p, tc.dir); got != tc.want {
+			t.Errorf("pathHasPrefix(%q, %q) = %v, want %v", tc.p, tc.dir, got, tc.want)
+		}
+	}
+}
+
+func TestTitleCase(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{"hello", "Hello"},
+		{"hello world", "Hello World"},
+		{"HELLO", "HELLO"},
+		{"a-b c", "A-B C"},
+		{"中文 abc", "中文 Abc"},
+	}
+	for _, tc := range tests {
+		if got := titleCase(tc.in); got != tc.want {
+			t.Errorf("titleCase(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

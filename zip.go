@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
@@ -44,14 +43,14 @@ func statFile(filename string) (info os.FileInfo, reader io.ReadCloser, err erro
 		if err != nil {
 			return
 		}
-		reader = ioutil.NopCloser(bytes.NewBuffer([]byte(target)))
+		reader = io.NopCloser(bytes.NewBuffer([]byte(target)))
 	} else if !info.IsDir() {
 		reader, err = os.Open(filename)
 		if err != nil {
 			return
 		}
 	} else {
-		reader = ioutil.NopCloser(bytes.NewBuffer(nil))
+		reader = io.NopCloser(bytes.NewBuffer(nil))
 	}
 	return
 }

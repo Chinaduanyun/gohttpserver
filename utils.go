@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // getLocalIP returns the non loopback local IP of the host
@@ -83,6 +84,39 @@ func isPathWithin(path, root string) bool {
 	}
 	// filepath.Rel on windows may return a path with the other separator
 	return !strings.HasPrefix(filepath.ToSlash(rel), "../")
+}
+
+// pathHasPrefix reports whether p is dir itself or lives under dir. Both are
+// slash separated paths relative to the served root, and an empty dir means
+// "the root", which matches everything.
+//
+// It replaces filepath.HasPrefix, which is deprecated exactly because it does
+// plain string prefix matching: dir "foo" used to also match "foobar/x", so
+// directory sizes were over-counted and search results leaked across sibling
+// directories with a common name prefix.
+func pathHasPrefix(p, dir string) bool {
+	dir = strings.Trim(filepath.ToSlash(dir), "/")
+	if dir == "" || dir == "." {
+		return true
+	}
+	p = strings.TrimPrefix(filepath.ToSlash(p), "/")
+	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+// titleCase upper-cases the first letter of every word. It replaces
+// strings.Title, deprecated since Go 1.18 because it mishandles some Unicode
+// punctuation. Only used as an HTML template helper, so a few lines beat
+// pulling in golang.org/x/text/cases.
+func titleCase(s string) string {
+	runes := []rune(s)
+	startOfWord := true
+	for i, r := range runes {
+		if startOfWord {
+			runes[i] = unicode.ToTitle(r)
+		}
+		startOfWord = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	return string(runes)
 }
 
 func isFile(path string) bool {
