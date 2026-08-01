@@ -61,6 +61,10 @@ type HTTPStaticServer struct {
 	DeepPathMaxDepth int
 	NoIndex          bool
 	MaxUploadSize    int64 // 0 means unlimited
+	FollowSymlinks   bool
+	// RootReal is Root with all symlinks resolved; it is the reference used to
+	// decide whether a resolved request path escaped the served directory.
+	RootReal string
 
 	indexes []IndexFileItem
 	m       *mux.Router
@@ -77,11 +81,21 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 		root = root + "/"
 	}
 	log.Printf("root path: %s\n", root)
+
+	// The root itself is allowed to be a symlink; resolve it once so that
+	// containment checks compare like with like.
+	rootReal, err := filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
+		log.Printf("WARN: cannot resolve root %s: %v", strconv.Quote(root), err)
+		rootReal = filepath.Clean(root)
+	}
+
 	m := mux.NewRouter()
 	s := &HTTPStaticServer{
-		Root:  root,
-		Theme: "black",
-		m:     m,
+		Root:     root,
+		RootReal: rootReal,
+		Theme:    "black",
+		m:        m,
 		bufPool: sync.Pool{
 			New: func() interface{} { return make([]byte, 32*1024) },
 		},
@@ -119,6 +133,51 @@ func (s *HTTPStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.m.ServeHTTP(w, r)
 }
 
+var errOutsideRoot = errors.New("resolved path is outside of the server root")
+
+// checkWithinRoot resolves every symlink component of path and verifies the
+// result still lives inside the (itself symlink-resolved) server root.
+//
+// If path does not exist yet (upload / mkdir targets), the deepest existing
+// ancestor is checked instead - that is enough, because a non-existing leaf
+// cannot be a symlink.
+func (s *HTTPStaticServer) checkWithinRoot(path string) error {
+	if s.FollowSymlinks {
+		return nil
+	}
+	p := filepath.Clean(path)
+	for {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			if !isPathWithin(resolved, s.RootReal) {
+				return errOutsideRoot
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return errOutsideRoot
+		}
+		p = parent
+	}
+}
+
+// safeRealPath is the single entry point every handler must use instead of
+// getRealPath. It returns ok=false (and has already written a 403) when the
+// request resolves outside the server root through a symlink.
+func (s *HTTPStaticServer) safeRealPath(w http.ResponseWriter, r *http.Request) (string, bool) {
+	realPath := s.getRealPath(r)
+	if err := s.checkWithinRoot(realPath); err != nil {
+		log.Printf("reject path %s: %v", strconv.Quote(realPath), err)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return "", false
+	}
+	return realPath, true
+}
+
 // Return real path with Seperator(/)
 func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 	path := mux.Vars(r)["path"]
@@ -136,7 +195,10 @@ func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 
 func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	if r.FormValue("json") == "true" {
 		s.hJSONList(w, r)
 		return
@@ -175,8 +237,10 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	path := mux.Vars(req)["path"]
-	realPath := s.getRealPath(req)
-	// path = filepath.Clean(path) // for safe reason, prevent path contain ..
+	realPath, ok := s.safeRealPath(w, req)
+	if !ok {
+		return
+	}
 	auth := s.readAccessConf(realPath)
 	if !auth.canDelete(req) {
 		http.Error(w, "Delete forbidden", http.StatusForbidden)
@@ -202,7 +266,10 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 const uploadMaxMemory = 32 << 20
 
 func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Request) {
-	dirpath := s.getRealPath(req)
+	dirpath, ok := s.safeRealPath(w, req)
+	if !ok {
+		return
+	}
 
 	if s.MaxUploadSize > 0 {
 		req.Body = http.MaxBytesReader(w, req.Body, s.MaxUploadSize)
@@ -349,7 +416,10 @@ func parseApkInfo(path string) (ai *ApkInfo) {
 
 func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	relPath := s.getRealPath(r)
+	relPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 
 	fi, err := os.Stat(relPath)
 	if err != nil {
@@ -380,7 +450,11 @@ func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
-	CompressToZip(w, s.getRealPath(r))
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
+	CompressToZip(w, realPath)
 }
 
 func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
@@ -412,7 +486,10 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		path = path[0:len(path)-6] + ".ipa"
 	}
 
-	relPath := s.getRealPath(r)
+	relPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	plinfo, err := parseIPA(relPath)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -438,6 +515,9 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
+	if _, ok := s.safeRealPath(w, r); !ok {
+		return
+	}
 	var plistUrl string
 
 	if r.URL.Scheme == "https" {
@@ -492,7 +572,11 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 }
 
 func (s *HTTPStaticServer) hFileOrDirectory(w http.ResponseWriter, r *http.Request) {
-	http.ServeFile(w, r, s.getRealPath(r))
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
+	http.ServeFile(w, r, realPath)
 }
 
 type HTTPFileInfo struct {
@@ -594,7 +678,10 @@ func (c *AccessConf) canUpload(r *http.Request) bool {
 
 func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	requestPath := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	search := r.FormValue("search")
 	auth := s.readAccessConf(realPath)
 	authInfo := AuthInfo{
@@ -623,6 +710,13 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, info := range infos {
+			// Hide symlinks that leave the served root; otherwise the listing
+			// would advertise files the handlers will refuse to serve anyway.
+			if info.Mode()&os.ModeSymlink != 0 {
+				if err := s.checkWithinRoot(filepath.Join(realPath, info.Name())); err != nil {
+					continue
+				}
+			}
 			fileInfoMap[filepath.Join(requestPath, info.Name())] = info
 		}
 	}
@@ -844,7 +938,10 @@ func checkFilename(name string) error {
 
 func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	extension := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 
 	if _, err := os.Stat(realPath); os.IsNotExist(err) {

@@ -52,6 +52,7 @@ type Configure struct {
 	NoIndex          bool   `yaml:"no-index"`
 	MaxUploadSize    string `yaml:"max-upload-size"`
 	CORS             string `yaml:"cors"`
+	FollowSymlinks   bool   `yaml:"follow-symlinks"`
 }
 
 const (
@@ -137,6 +138,7 @@ func parseFlags() error {
 	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
 	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
 	kingpin.Flag("cors", "comma separated list of allowed CORS origins, eg https://a.com,https://b.com; empty (default) disables CORS entirely").StringVar(&gcfg.CORS)
+	kingpin.Flag("follow-symlinks", "follow symlinks that point outside the root directory (unsafe, default false)").BoolVar(&gcfg.FollowSymlinks)
 
 	kingpin.Parse() // first parse conf
 
@@ -249,6 +251,10 @@ func main() {
 	ss.Upload = gcfg.Upload
 	ss.Delete = gcfg.Delete
 	ss.DeepPathMaxDepth = gcfg.DeepPathMaxDepth
+	ss.FollowSymlinks = gcfg.FollowSymlinks
+	if ss.FollowSymlinks {
+		log.Printf("WARN: --follow-symlinks is on, symlinks may expose files outside %s", strconv.Quote(ss.Root))
+	}
 
 	maxUploadSize, err := parseHumanSize(gcfg.MaxUploadSize)
 	if err != nil {

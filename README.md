@@ -147,6 +147,14 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --cors https://app.example.com,https://other.example.com
   ```
 
+- Symlinks pointing outside the root directory are **rejected by default**
+  (`403`) and hidden from directory listings. The root directory itself may be
+  a symlink. Pass `--follow-symlinks` to get the old (unsafe) behaviour back.
+
+  ```sh
+  $ gohttpserver --follow-symlinks
+  ```
+
 The HTTP server sets `ReadHeaderTimeout` (10s, against Slowloris),
 `IdleTimeout` (120s) and `MaxHeaderBytes` (1MiB). It deliberately does **not**
 set `ReadTimeout`/`WriteTimeout`, because those would abort long running
