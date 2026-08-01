@@ -1,281 +1,206 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <meta name="theme-color" content="#000000">  
+  <meta charset="utf-8">
+  <!-- user-scalable=no was removed on purpose: blocking pinch zoom is an
+       accessibility problem and browsers ignore it anyway. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <title>[[.Title]]</title>
-  <link rel="shortcut icon" type="image/png" href="[[.Prefix]]/-/assets/favicon.png" />
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/bootstrap-3.3.5/css/bootstrap.min.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/font-awesome-4.6.3/css/font-awesome.min.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/css/github-markdown.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/css/dropzone.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/css/scrollUp-image.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/css/style.css">
-  <link rel="stylesheet" type="text/css" href="[[.Prefix]]/-/assets/themes/[[.Theme]].css">
+  <link rel="shortcut icon" type="image/png" href="[[.Prefix]]/-/assets/favicon.png">
+  <link rel="stylesheet" href="[[.Prefix]]/-/assets/font-awesome-4.7.0/css/font-awesome.min.css">
+  <link rel="stylesheet" href="[[.Prefix]]/-/assets/css/app.css">
+  <!-- All scripts are external files: the CSP forbids inline script. Server
+       side values are handed over through the data-* attributes on <body>. -->
+  <script defer src="[[.Prefix]]/-/assets/js/qrcode.js"></script>
+  <script defer src="[[.Prefix]]/-/assets/js/showdown-2.1.0.min.js"></script>
+  <script defer src="[[.Prefix]]/-/assets/js/app.js"></script>
 </head>
 
-<body id="app">
-  <nav class="navbar navbar-default">
-    <div class="container">
-      <div class="container">
-        <div class="navbar-header">
-          <button type="button" class="navbar-toggle collapsed" data-toggle="collapse" data-target="#bs-example-navbar-collapse-2">
-            <span class="sr-only">Toggle navigation</span>
-            <span class="icon-bar"></span>
-            <span class="icon-bar"></span>
-            <span class="icon-bar"></span>
-          </button>
-          <a class="navbar-brand" href="[[.Prefix]]/">[[.Title]]</a>
-        </div>
-        <div class="collapse navbar-collapse" id="bs-example-navbar-collapse-2">
-          <ul class="nav navbar-nav">
-            <li class="hidden-xs">
-              <a href="javascript:void(0)" v-on:click='genQrcode()'>
-                View in Phone
-                <span class="glyphicon glyphicon-qrcode"></span>
-              </a>
-            </li>
-          </ul>
+<body data-prefix="[[.Prefix]]" data-accent="[[.Theme]]" data-no-index="[[.NoIndex]]">
+  <header class="topbar">
+    <div class="wrap topbar__inner">
+      <a class="brand" href="[[.Prefix]]/">[[.Title]]</a>
+      <span class="topbar__spacer"></span>
 
-          [[if not .NoIndex ]]
-          <form class="navbar-form navbar-right">
-            <div class="input-group">
-              <input type="text" name="search" class="form-control" placeholder="Search text" v-bind:value="search"
-                autofocus>
-              <span class="input-group-btn">
-                <button class="btn btn-default" type="submit">
-                  <span class="glyphicon glyphicon-search"></span>
-                </button>
-              </span>
-            </div>
-          </form>
-          [[end]]
-          <ul id="nav-right-bar" class="nav navbar-nav navbar-right">
-          </ul>
-        </div>
-      </div>
+      [[if not .NoIndex]]
+      <form class="search" id="search-form" role="search">
+        <label class="visually-hidden" for="search-input">Search files</label>
+        <input type="search" id="search-input" name="search" placeholder="Search  ( / )" autocomplete="off"
+          spellcheck="false">
+        <button class="iconbtn" type="submit" aria-label="Search">
+          <i class="fa fa-search" aria-hidden="true"></i>
+        </button>
+      </form>
+      [[end]]
+
+      <button class="iconbtn" id="btn-qrcode" type="button" aria-label="Show QR code of this directory"
+        title="Share this directory">
+        <i class="fa fa-qrcode" aria-hidden="true"></i>
+      </button>
+      <button class="iconbtn" id="btn-scheme" type="button" aria-label="Switch colour scheme" title="Colour scheme">
+        <i class="fa fa-adjust" aria-hidden="true"></i>
+      </button>
     </div>
-  </nav>
-  <div class="container">
-    <div class="col-md-12">
-      <ol class="breadcrumb">
-        <li>
-          <a v-on:click='changePath("/", $event)' href="/"><i class="fa fa-home"></i></a>
-        </li>
-        <li v-for="bc in breadcrumb.slice(0, breadcrumb.length-1)">
-          <a v-on:click='changePath(bc.path, $event)' href="{{bc.path}}">{{bc.name}}</a>
-        </li>
-        <li v-if="breadcrumb.length >= 1">
-          {{breadcrumb.slice(-1)[0].name}}
-        </li>
-      </ol>
-      <table class="table table-hover" v-if="!previewMode">
+  </header>
+
+  <main class="wrap" id="main">
+    <nav aria-label="Breadcrumb">
+      <ol class="crumbs" id="crumbs"></ol>
+    </nav>
+
+    <div class="toolbar">
+      <button class="btn" id="btn-up" type="button" title="Go to the parent directory">
+        <i class="fa fa-level-up" aria-hidden="true"></i> Up
+      </button>
+      <button class="btn" id="btn-hidden" type="button" aria-pressed="false">
+        <i class="fa fa-eye-slash" aria-hidden="true"></i> Hidden
+      </button>
+      <button class="btn" id="btn-upload" type="button" hidden>
+        <i class="fa fa-upload" aria-hidden="true"></i> Upload
+      </button>
+      <button class="btn" id="btn-mkdir" type="button" hidden>
+        <i class="fa fa-folder-o" aria-hidden="true"></i> New folder
+      </button>
+      <button class="btn" id="btn-zip" type="button" title="Download this directory as a zip archive">
+        <i class="fa fa-file-archive-o" aria-hidden="true"></i> Zip
+      </button>
+      <span class="toolbar__spacer"></span>
+      <span class="count" id="count" aria-live="polite"></span>
+    </div>
+
+    <div class="panel">
+      <table class="listing" id="listing" hidden>
+        <caption class="visually-hidden">Directory listing</caption>
         <thead>
           <tr>
-            <td colspan=4>
-              <!-- <button class="btn btn-xs btn-default" v-on:click='toggleHidden()'>
-                Back <i class="fa" v-bind:class='showHidden ? "fa-eye" : "fa-eye-slash"'></i>
-              </button> -->
-              <div>
-                <button class="btn btn-xs btn-default" onclick="history.back()">
-                  Back <i class="fa fa-arrow-left"></i>
-                </button>
-                <button class="btn btn-xs btn-default" v-on:click='toggleHidden()'>
-                  Hidden <i class="fa" v-bind:class='showHidden ? "fa-eye" : "fa-eye-slash"'></i>
-                </button>
-                <button class="btn btn-xs btn-default" v-show="auth.upload" data-toggle="modal" data-target="#upload-modal">
-                  Upload <i class="fa fa-upload"></i>
-                </button>
-                <button class="btn btn-xs btn-default" v-show="auth.delete" @click="makeDirectory">
-                  New Folder <i class="fa fa-folder"></i>
-                </button>
-              </div>
-            </td>
-          </tr>
-          <tr>
-            <th>Name</th>
-            <th>Size</th>
-            <th class="hidden-xs">
-              <span style="cursor: pointer" v-on:click='mtimeTypeFromNow = !mtimeTypeFromNow'>ModTime</span>
+            <th scope="col" class="col-name" data-key="name">
+              <button type="button" data-sort="name">Name <i class="fa fa-sort" aria-hidden="true"></i></button>
             </th>
-            <th>Actions</th>
+            <th scope="col" class="col-size" data-key="size">
+              <button type="button" data-sort="size">Size <i class="fa fa-sort" aria-hidden="true"></i></button>
+            </th>
+            <th scope="col" class="col-time" data-key="mtime">
+              <button type="button" data-sort="mtime">Modified <i class="fa fa-sort" aria-hidden="true"></i></button>
+            </th>
+            <th scope="col" class="col-actions">
+              <span class="visually-hidden">Actions</span>
+            </th>
           </tr>
         </thead>
-        <tbody>
-          <tr v-for="f in computedFiles">
-            <td>
-              <a v-on:click='clickFileOrDir(f, $event)' href="{{getEncodePath(f.name)}}">
-                <!-- ?raw=false -->
-                <i style="padding-right: 0.5em" class="fa" v-bind:class='genFileClass(f)'></i> {{f.name}}
-              </a>
-              <!-- for search -->
-              <button v-show="f.type == 'file' && f.name.indexOf('/') >= 0" class="btn btn-default btn-xs" @click="changeParentDirectory(f.path)">
-                <i class="fa fa-folder-open-o"></i>
-              </button>
-            </td>
-            <td><span v-if="f.type == 'dir'">~</span> {{f.size | formatBytes}}</td>
-            <td class="hidden-xs">{{formatTime(f.mtime)}}</td>
-            <td style="text-align: left">
-              <template v-if="f.type == 'dir'">
-                <a class="btn btn-default btn-xs" href="{{getEncodePath(f.name)}}/?op=archive">
-                  <span class="hidden-xs">Archive</span> Zip
-                  <span class="glyphicon glyphicon-download-alt"></span>
-                </a>
-                <button class="btn btn-default btn-xs" v-on:click="showInfo(f)">
-                    <span class="glyphicon glyphicon-info-sign"></span>
-                </button>
-                <button class="btn btn-default btn-xs" v-if="auth.delete" v-on:click="deletePathConfirm(f, $event)">
-                  <span style="color:#CC3300" class="glyphicon glyphicon-trash"></span>
-                </button>
-              </template>
-              <template v-if="f.type == 'file'">
-                <a class="btn btn-default btn-xs hidden-xs" href="{{genDownloadURL(f)}}">
-                  <span class="hidden-xs">Download</span>
-                  <span class="glyphicon glyphicon-download-alt"></span>
-                </a>
-                <button class="btn btn-default btn-xs bstooltip" data-trigger="manual" data-title="Copied!"
-                  data-clipboard-text="{{genDownloadURL(f)}}">
-                  <i class="fa fa-copy"></i>
-                </button>
-                <button class="btn btn-default btn-xs" v-on:click="showInfo(f)">
-                  <span class="glyphicon glyphicon-info-sign"></span>
-                </button>
-                <button class="btn btn-default btn-xs hidden-xs" v-on:click="genQrcode(f.name)">
-                  <span v-if="shouldHaveQrcode(f.name)">QRCode</span>
-                  <span class="glyphicon glyphicon-qrcode"></span>
-                </button>
-                <a class="btn btn-default btn-xs visible-xs" v-if="shouldHaveQrcode(f.name)" href="{{genInstallURL(f.name)}}">
-                  Install <i class="fa fa-cube"></i>
-                </a>
-                <button class="btn btn-default btn-xs" v-if="auth.delete" v-on:click="deletePathConfirm(f, $event)">
-                  <span style="color:#CC3300" class="glyphicon glyphicon-trash"></span>
-                </button>
-              </template>
-            </td>
-          </tr>
-        </tbody>
+        <tbody id="listing-body"></tbody>
       </table>
-    </div>
-    <div class="col-md-12" id="preview" v-if="preview.filename">
-      <div class="panel panel-default">
-        <div class="panel-heading">
-          <h3 class="panel-title" style="font-weight: normal">
-            <i class="fa" v-bind:class='genFileClass(previewFile)'></i> {{preview.filename}}
-          </h3>
-        </div>
-        <div class="panel-body">
-          <!-- Escape README preview content to prevent stored XSS from uploaded markdown. -->
-          <article class="markdown-body">{{ preview.contentHTML }}
-          </article>
-        </div>
-      </div>
-    </div>
-    <div class="col-md-12" id="content">
-      <!-- Small qrcode modal -->
-      <div id="qrcode-modal" class="modal fade" tabindex="-1" role="dialog">
-        <div class="modal-dialog">
-          <div class="modal-content">
-            <div class="modal-header">
-              <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-              <h4 class="modal-title">
-                <span id="qrcode-title"></span>
-                <a style="font-size: 0.6em" href="#" id="qrcode-link">[view]</a>
-              </h4>
-            </div>
-            <div class="modal-body clearfix">
-              <div id="qrcodeCanvas" class="pull-left"></div>
-              <div id="qrcodeRight" class="pull-left">
-                <p>
-                  <a href="#">下载链接</a>
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      <!-- Upload modal-->
-      <div id="upload-modal" class="modal fade" tabindex="-1" role="dialog">
-        <div class="modal-dialog">
-          <div class="modal-content">
-            <div class="modal-header">
-              <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-              <h4 class="modal-title">
-                <i class="fa fa-upload"></i> File upload
-              </h4>
-            </div>
-            <div class="modal-body">
-              <form action="#" class="dropzone" id="upload-form"></form>
-            </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-default" @click="removeAllUploads">RemoveAll</button>
-              <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <!-- File info modal -->
-      <div id="file-info-modal" class="modal fade" tabindex="-1" role="dialog">
-        <div class="modal-dialog">
-          <div class="modal-content">
-            <div class="modal-header">
-              <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-              <h4 class="modal-title">
-                <span id="file-info-title"></span>
-              </h4>
-            </div>
-            <div class="modal-body">
-              <pre id="file-info-content"></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div class="col-md-12">
-      <div id="footer" class="pull-right" style="margin: 2em 1em">
-        <a href="https://github.com/codeskyblue/gohttpserver">gohttpserver ({{version}})</a>, by <a href="https://github.com/codeskyblue">codeskyblue</a>.
-      </div>
-    </div>
-  </div>
-  <script>
-    window.URL_PFEFIX = "[[.Prefix]]"
-  </script>
-  <script src="[[.Prefix]]/-/assets/js/jquery-3.1.0.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/jquery.qrcode.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/jquery.scrollUp.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/qrcode.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/vue-1.0.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/showdown-1.6.4.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/moment.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/dropzone.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/underscore-min.js"></script>
-  <script src="[[.Prefix]]/-/assets/js/clipboard-1.5.12.min.js"></script>
-  <script src="[[.Prefix]]/-/assets/bootstrap-3.3.5/js/bootstrap.min.js"></script>
-  <script src='[[.Prefix]]/-/assets/[["js/index.js" | urlhash ]]'></script>
-  <!-- <script src="[[.Prefix]]/-/assets/js/index.js"></script> -->
-  <!--Sync status bar color with border-color on mobile platforms.-->
-  <script>
-    var META = document.getElementsByTagName("meta");
-    META[2]["content"]=$('.navbar').css('border-color');
-  </script>
-  [[if .GoogleTrackerID ]]
-  <script>
-    (function (i, s, o, g, r, a, m) {
-      i['GoogleAnalyticsObject'] = r;
-      i[r] = i[r] || function () {
-        (i[r].q = i[r].q || []).push(arguments)
-      }, i[r].l = 1 * new Date();
-      a = s.createElement(o),
-        m = s.getElementsByTagName(o)[0];
-      a.async = 1;
-      a.src = g;
-      m.parentNode.insertBefore(a, m)
-    })(window, document, 'script', 'https://www.google-analytics.com/analytics.js', 'ga');
 
-    ga('create', '[[.GoogleTrackerID]]', 'auto');
-    ga('send', 'pageview');
-  </script> [[ end ]]
+      <div id="skeleton" hidden>
+        <div class="skeleton-row">
+          <span class="skeleton-bar skeleton-bar--name"></span>
+          <span class="skeleton-bar skeleton-bar--size"></span>
+          <span class="skeleton-bar skeleton-bar--time"></span>
+        </div>
+        <div class="skeleton-row">
+          <span class="skeleton-bar skeleton-bar--name"></span>
+          <span class="skeleton-bar skeleton-bar--size"></span>
+          <span class="skeleton-bar skeleton-bar--time"></span>
+        </div>
+        <div class="skeleton-row">
+          <span class="skeleton-bar skeleton-bar--name"></span>
+          <span class="skeleton-bar skeleton-bar--size"></span>
+          <span class="skeleton-bar skeleton-bar--time"></span>
+        </div>
+        <div class="skeleton-row">
+          <span class="skeleton-bar skeleton-bar--name"></span>
+          <span class="skeleton-bar skeleton-bar--size"></span>
+          <span class="skeleton-bar skeleton-bar--time"></span>
+        </div>
+      </div>
+
+      <div class="state" id="state-empty" hidden>
+        <i class="fa fa-folder-open-o" aria-hidden="true"></i>
+        <div id="state-empty-text">This directory is empty.</div>
+      </div>
+
+      <div class="state state--error" id="state-error" hidden role="alert">
+        <i class="fa fa-exclamation-triangle" aria-hidden="true"></i>
+        <div id="state-error-text"></div>
+        <p><button class="btn" type="button" id="btn-retry">Retry</button></p>
+      </div>
+    </div>
+
+    <section class="panel preview" id="preview" hidden>
+      <div class="preview__head">
+        <i class="fa fa-file-text-o" aria-hidden="true" id="preview-icon"></i>
+        <span id="preview-title"></span>
+      </div>
+      <div class="preview__body">
+        <article class="markdown-body" id="preview-body"></article>
+      </div>
+    </section>
+
+    <div class="footer">
+      <a href="https://github.com/codeskyblue/gohttpserver" rel="noopener noreferrer">gohttpserver</a>
+      <span id="version"></span>
+    </div>
+  </main>
+
+  <button class="scroll-top" id="scroll-top" type="button" aria-label="Scroll back to top" hidden>
+    <i class="fa fa-arrow-up" aria-hidden="true"></i>
+  </button>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+  <div class="drop-overlay" id="drop-overlay" hidden>Drop files to upload</div>
+
+  <!-- QR code dialog -->
+  <dialog id="qr-dialog" aria-labelledby="qr-dialog-title">
+    <div class="dialog__head">
+      <h2 id="qr-dialog-title">QR code</h2>
+      <button class="dialog__close" type="button" data-close aria-label="Close">&times;</button>
+    </div>
+    <div class="dialog__body">
+      <div class="qr">
+        <div id="qr-canvas"></div>
+        <div class="qr__side">
+          <a class="qr__url" id="qr-url" href="#" rel="noopener noreferrer"></a>
+          <button class="btn" type="button" id="qr-copy">
+            <i class="fa fa-clipboard" aria-hidden="true"></i> Copy link
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- File info dialog -->
+  <dialog id="info-dialog" aria-labelledby="info-dialog-title">
+    <div class="dialog__head">
+      <h2 id="info-dialog-title"></h2>
+      <button class="dialog__close" type="button" data-close aria-label="Close">&times;</button>
+    </div>
+    <div class="dialog__body">
+      <pre class="info-pre" id="info-body"></pre>
+    </div>
+  </dialog>
+
+  <!-- Upload dialog -->
+  <dialog id="upload-dialog" aria-labelledby="upload-dialog-title">
+    <div class="dialog__head">
+      <h2 id="upload-dialog-title">Upload</h2>
+      <button class="dialog__close" type="button" data-close aria-label="Close">&times;</button>
+    </div>
+    <div class="dialog__body">
+      <label class="dropzone" id="dropzone">
+        <i class="fa fa-cloud-upload" aria-hidden="true"></i>
+        <span>Drop files here, or click to choose</span>
+        <input type="file" id="file-input" multiple>
+      </label>
+      <p class="count" id="upload-target"></p>
+      <ul class="queue" id="upload-queue"></ul>
+    </div>
+    <div class="dialog__foot">
+      <button class="btn" type="button" id="btn-clear-finished">Clear finished</button>
+      <button class="btn btn--primary" type="button" data-close>Close</button>
+    </div>
+  </dialog>
 </body>
 
 </html>
