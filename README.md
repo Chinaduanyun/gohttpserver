@@ -129,6 +129,21 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --delete
   ```
 
+## Security options
+
+- Limit the size of a single upload request (default `1GB`, `0` disables the
+  limit). Accepts human readable sizes such as `500MB`, `1.5GB`; `KB/MB/GB/TB`
+  are 1024 based. Oversized requests get a `413`.
+
+  ```sh
+  $ gohttpserver --upload --max-upload-size 200MB
+  ```
+
+The HTTP server sets `ReadHeaderTimeout` (10s, against Slowloris),
+`IdleTimeout` (120s) and `MaxHeaderBytes` (1MiB). It deliberately does **not**
+set `ReadTimeout`/`WriteTimeout`, because those would abort long running
+uploads and downloads of large files.
+
 ## Advanced usage
 Add access rule by creating a `.ghs.yml` file under a sub-directory. An example:
 

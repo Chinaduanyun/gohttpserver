@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/alecthomas/kingpin"
 	accesslog "github.com/codeskyblue/go-accesslog"
@@ -47,9 +48,20 @@ type Configure struct {
 		Type string   `yaml:"type"` // http
 		HTTP []string `yaml:"http"`
 	} `yaml:"auth"`
-	DeepPathMaxDepth int  `yaml:"deep-path-max-depth"`
-	NoIndex          bool `yaml:"no-index"`
+	DeepPathMaxDepth int    `yaml:"deep-path-max-depth"`
+	NoIndex          bool   `yaml:"no-index"`
+	MaxUploadSize    string `yaml:"max-upload-size"`
 }
+
+const (
+	// readHeaderTimeout only bounds how long a client may take to send its
+	// request headers, which is what Slowloris abuses. Deliberately NO
+	// ReadTimeout / WriteTimeout: this is a file server, and those two would
+	// cut large uploads/downloads in half mid-transfer.
+	readHeaderTimeout = 10 * time.Second
+	idleTimeout       = 120 * time.Second
+	maxHeaderBytes    = 1 << 20
+)
 
 type httpLogger struct{}
 
@@ -99,6 +111,7 @@ func parseFlags() error {
 	gcfg.Title = "Go HTTP File Server"
 	gcfg.DeepPathMaxDepth = 5
 	gcfg.NoIndex = false
+	gcfg.MaxUploadSize = "1GB"
 
 	kingpin.HelpFlag.Short('h')
 	kingpin.Version(versionMessage())
@@ -121,6 +134,7 @@ func parseFlags() error {
 	kingpin.Flag("google-tracker-id", "set to empty to disable it").StringVar(&gcfg.GoogleTrackerID)
 	kingpin.Flag("deep-path-max-depth", "set to -1 to not combine dirs").IntVar(&gcfg.DeepPathMaxDepth)
 	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
+	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
 
 	kingpin.Parse() // first parse conf
 
@@ -208,6 +222,17 @@ func main() {
 	ss.Delete = gcfg.Delete
 	ss.DeepPathMaxDepth = gcfg.DeepPathMaxDepth
 
+	maxUploadSize, err := parseHumanSize(gcfg.MaxUploadSize)
+	if err != nil {
+		log.Fatalf("--max-upload-size: %v", err)
+	}
+	ss.MaxUploadSize = maxUploadSize
+	if maxUploadSize > 0 {
+		log.Printf("max upload size: %d bytes", maxUploadSize)
+	} else {
+		log.Printf("max upload size: unlimited")
+	}
+
 	if gcfg.PlistProxy != "" {
 		u, err := url.Parse(gcfg.PlistProxy)
 		if err != nil {
@@ -274,9 +299,13 @@ func main() {
 	srv := &http.Server{
 		Handler: mainRouter,
 		Addr:    gcfg.Addr,
+		// See the comment on readHeaderTimeout: no ReadTimeout/WriteTimeout on
+		// purpose, they would break large file transfers.
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
-	var err error
 	if gcfg.Key != "" && gcfg.Cert != "" {
 		err = srv.ListenAndServeTLS(gcfg.Cert, gcfg.Key)
 	} else {

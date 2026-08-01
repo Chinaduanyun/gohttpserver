@@ -60,6 +60,7 @@ type HTTPStaticServer struct {
 	GoogleTrackerID  string
 	DeepPathMaxDepth int
 	NoIndex          bool
+	MaxUploadSize    int64 // 0 means unlimited
 
 	indexes []IndexFileItem
 	m       *mux.Router
@@ -196,8 +197,27 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	w.Write([]byte("Success"))
 }
 
+// uploadMaxMemory mirrors net/http's defaultMaxMemory: how much of a multipart
+// body is buffered in RAM before spilling to temp files.
+const uploadMaxMemory = 32 << 20
+
 func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Request) {
 	dirpath := s.getRealPath(req)
+
+	if s.MaxUploadSize > 0 {
+		req.Body = http.MaxBytesReader(w, req.Body, s.MaxUploadSize)
+	}
+	// Parse the body up front so that an oversized upload is reported as a clean
+	// 413 instead of surfacing later as a confusing 403 (empty token) or 500.
+	if err := req.ParseMultipartForm(uploadMaxMemory); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, fmt.Sprintf("Upload too large, max %d bytes", s.MaxUploadSize), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// Any other error (most commonly ErrNotMultipart for a plain mkdir POST)
+		// is handled by the normal flow below.
+	}
 
 	// check auth
 	auth := s.readAccessConf(dirpath)
