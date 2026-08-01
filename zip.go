@@ -25,7 +25,7 @@ func sanitizedName(filename string) string {
 		runtime.GOOS == "windows" {
 		filename = filename[2:]
 	}
-	filename = strings.TrimLeft(strings.Replace(filename, `\`, "/", -1), `/`)
+	filename = strings.TrimLeft(strings.ReplaceAll(filename, `\`, "/"), `/`)
 	filename = filepath.ToSlash(filename)
 	filename = filepath.Clean(filename)
 	return filename
@@ -91,7 +91,7 @@ func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string)
 	zw := &Zip{Writer: zip.NewWriter(w)}
 	defer zw.Close()
 
-	filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -107,6 +107,10 @@ func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string)
 		}
 		return zw.Add(zipPath, path)
 	})
+	if err != nil {
+		// The response body is already half written, so this can only be logged.
+		log.Printf("WARN: archive %s: %v", strconv.Quote(rootDir), err)
+	}
 }
 
 const (

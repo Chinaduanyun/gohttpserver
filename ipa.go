@@ -28,7 +28,7 @@ func parseIPA(path string) (plinfo *plistBundle, err error) {
 		}
 	}
 	if plfile == nil {
-		err = errors.New("Info.plist file not found")
+		err = errors.New("no Info.plist found in the ipa")
 		return
 	}
 	plreader, err := plfile.Open()

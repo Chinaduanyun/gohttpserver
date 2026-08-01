@@ -139,7 +139,9 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 		Theme:    "black",
 		m:        m,
 		bufPool: sync.Pool{
-			New: func() any { return make([]byte, 32*1024) },
+			// A pointer, not a plain slice: putting a slice back into a
+			// sync.Pool allocates a fresh interface header every time.
+			New: func() any { b := make([]byte, 32*1024); return &b },
 		},
 		NoIndex: noIndex,
 	}
@@ -150,7 +152,9 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 			for {
 				startTime := time.Now()
 				log.Println("Started making search index")
-				s.makeIndex()
+				if err := s.makeIndex(); err != nil {
+					log.Printf("WARN: search index: %v", err)
+				}
 				log.Printf("Completed search index in %v", time.Since(startTime))
 				time.Sleep(time.Minute * 10)
 			}
@@ -419,7 +423,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	if file == nil { // only mkdir
 		w.Header().Set("Content-Type", "application/json;charset=utf-8")
-		json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, map[string]any{
 			"success":     true,
 			"destination": s.relativeToRoot(dirpath),
 		})
@@ -433,7 +437,10 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	}
 	defer func() {
 		file.Close()
-		req.MultipartForm.RemoveAll() // Seen from go source code, req.MultipartForm not nil after call FormFile(..)
+		// Seen from go source code, req.MultipartForm not nil after call FormFile(..)
+		if err := req.MultipartForm.RemoveAll(); err != nil {
+			log.Printf("WARN: remove multipart temp files: %v", err)
+		}
 	}()
 
 	filename := req.FormValue("filename")
@@ -455,9 +462,9 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	buf := s.bufPool.Get().([]byte)
+	buf := s.bufPool.Get().(*[]byte)
 	defer s.bufPool.Put(buf)
-	_, copyErr = io.CopyBuffer(dst, file, buf)
+	_, copyErr = io.CopyBuffer(dst, file, *buf)
 	dst.Close()
 	if copyErr != nil {
 		log.Println("Handle upload file:", err)
@@ -474,14 +481,14 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		if err != nil {
 			message = err.Error()
 		}
-		json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, map[string]any{
 			"success":     err == nil,
 			"description": message,
 		})
 		return
 	}
 
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"success":     true,
 		"destination": s.relativeToRoot(dstPath),
 	})
@@ -1114,18 +1121,28 @@ func renderHTML(w http.ResponseWriter, name string, v any) {
 		_tmpls[name] = t
 		_tmplsMu.Unlock()
 	}
-	t.Execute(w, v)
+	if err := t.Execute(w, v); err != nil {
+		log.Printf("WARN: render %s: %v", name, err)
+	}
+}
+
+// writeJSON encodes v onto an already prepared response. An encoding failure
+// can only be reported to the log; the status line is long gone by then.
+func writeJSON(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("WARN: write json response: %v", err)
+	}
 }
 
 func checkFilename(name string) error {
 	if name == "" {
-		return errors.New("Name should not be empty")
+		return errors.New("name should not be empty")
 	}
 	if name == "." || name == ".." {
-		return errors.New("Name should not be \".\" or \"..\"")
+		return errors.New("name should not be \".\" or \"..\"")
 	}
 	if strings.ContainsAny(name, "\\/:*<>|") {
-		return errors.New("Name should not contains \\/:*<>|")
+		return errors.New("name should not contain \\/:*<>|")
 	}
 	return nil
 }

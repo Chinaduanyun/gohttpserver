@@ -1,7 +1,9 @@
 version: 2
+
 before:
   hooks:
     - go mod tidy
+
 builds:
   - env:
       - CGO_ENABLED=0
@@ -15,18 +17,34 @@ builds:
       - amd64
       - arm64
       - "386"
-    goarm:
-      - "6"
+    ignore:
+      # macOS has not shipped 32 bit binaries for years.
+      - goos: darwin
+        goarch: "386"
 
 archives:
-  - format: tar.gz
-    # use zip for windows archives
+  # "format" was renamed to "formats" (a list) in goreleaser v2.
+  - formats: [tar.gz]
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
 
-# brews:
-#   - tap:
-#       owner: codeskyblue
-#       name: homebrew-tap
-#     folder: Formula
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'
+      - '^chore\(ci\):'
+      - Merge pull request
+      - Merge branch
+
+release:
+  draft: false
+  prerelease: auto

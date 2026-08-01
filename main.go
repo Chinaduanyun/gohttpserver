@@ -185,7 +185,8 @@ func versionMessage() string {
   Built:          {{.Built}}
   Site:           {{.Site}}`))
 	buf := bytes.NewBuffer(nil)
-	t.Execute(buf, map[string]any{
+	// The template is a constant, it cannot fail to execute.
+	_ = t.Execute(buf, map[string]any{
 		"Version":   VERSION,
 		"GoVersion": runtime.Version(),
 		"OSArch":    runtime.GOOS + "/" + runtime.GOARCH,
