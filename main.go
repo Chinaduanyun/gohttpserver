@@ -368,14 +368,46 @@ func corsMiddleware(origins []string) func(http.Handler) http.Handler {
 	}
 }
 
-func multiBasicAuth(auths []string) func(http.Handler) http.Handler {
-	userPassMap := make(map[string]string)
+// authHTTPHint is appended to every --auth-http error, because the failure mode
+// people actually hit is "everything answers 401 and I have no idea why".
+const authHTTPHint = `--auth-type http needs at least one --auth-http user:pass ` +
+	`(repeat the flag for more users), or an equivalent auth.http list in the --conf file`
+
+// parseBasicAuthUsers validates the --auth-http entries and turns them into a
+// user -> password map.
+//
+// This used to silently drop anything without a colon, which combined with an
+// empty list produced a server where every single request failed to
+// authenticate. That is fail-closed, but it is also unexplainable from the
+// outside, so every problem is now a hard startup error instead.
+func parseBasicAuthUsers(auths []string) (map[string]string, error) {
+	userPassMap := make(map[string]string, len(auths))
 	for _, auth := range auths {
-		userpass := strings.SplitN(auth, ":", 2)
-		if len(userpass) == 2 {
-			userPassMap[userpass[0]] = userpass[1]
+		user, pass, ok := strings.Cut(auth, ":")
+		if !ok {
+			return nil, fmt.Errorf("--auth-http %s: missing ':' separator, expected user:pass; %s",
+				strconv.Quote(auth), authHTTPHint)
 		}
+		if user == "" {
+			return nil, fmt.Errorf("--auth-http %s: empty user name, expected user:pass; %s",
+				strconv.Quote(auth), authHTTPHint)
+		}
+		if _, dup := userPassMap[user]; dup {
+			return nil, fmt.Errorf("--auth-http: user %s is configured more than once, "+
+				"remove the duplicate so it is unambiguous which password applies", strconv.Quote(user))
+		}
+		if pass == "" {
+			log.Printf("WARN: --auth-http user %s has an empty password", strconv.Quote(user))
+		}
+		userPassMap[user] = pass
 	}
+	if len(userPassMap) == 0 {
+		return nil, fmt.Errorf("no HTTP basic auth user configured: %s", authHTTPHint)
+	}
+	return userPassMap, nil
+}
+
+func multiBasicAuth(userPassMap map[string]string) func(http.Handler) http.Handler {
 	return httpauth.BasicAuth(httpauth.AuthOptions{
 		Realm: "Restricted",
 		AuthFunc: func(user, pass string, request *http.Request) bool {
@@ -474,7 +506,12 @@ func main() {
 	case "":
 		// no authentication
 	case "http":
-		hdlr = multiBasicAuth(gcfg.Auth.HTTP)(hdlr)
+		users, err := parseBasicAuthUsers(gcfg.Auth.HTTP)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("http basic auth enabled for %d user(s)", len(users))
+		hdlr = multiBasicAuth(users)(hdlr)
 	default:
 		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
 	}

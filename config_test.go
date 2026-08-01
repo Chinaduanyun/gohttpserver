@@ -277,3 +277,50 @@ func TestParseFlagsRejectsUnknownFlagAndPositionalArgs(t *testing.T) {
 		t.Error("positional arguments should be an error")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// --auth-http validation
+// ---------------------------------------------------------------------------
+
+func TestParseBasicAuthUsers(t *testing.T) {
+	users, err := parseBasicAuthUsers([]string{"alice:secret", "bob:pass:with:colons"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(users) != 2 || users["alice"] != "secret" || users["bob"] != "pass:with:colons" {
+		t.Errorf("users = %v", users)
+	}
+}
+
+// An --auth-type http server with no usable user answers 401 to everything,
+// which is impossible to diagnose from the outside. Refuse to start instead.
+func TestParseBasicAuthUsersRejectsUnusableConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []string
+	}{
+		{"empty list", nil},
+		{"no colon", []string{"alicesecret"}},
+		{"empty user", []string{":secret"}},
+		{"one good one bad", []string{"alice:secret", "bob"}},
+		{"duplicate user", []string{"alice:secret", "alice:other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseBasicAuthUsers(tc.in); err == nil {
+				t.Errorf("parseBasicAuthUsers(%q) = nil error, want an error", tc.in)
+			}
+		})
+	}
+}
+
+// An empty password is legal (some setups use the user name as the only
+// secret), but it must not silently drop the user.
+func TestParseBasicAuthUsersAllowsEmptyPassword(t *testing.T) {
+	users, err := parseBasicAuthUsers([]string{"alice:"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(users) != 1 || users["alice"] != "" {
+		t.Errorf("users = %v", users)
+	}
+}
