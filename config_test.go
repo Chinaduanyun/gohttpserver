@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -275,5 +276,261 @@ func TestParseFlagsRejectsUnknownFlagAndPositionalArgs(t *testing.T) {
 	}
 	if _, err := parseArgs([]string{"leftover"}); err == nil {
 		t.Error("positional arguments should be an error")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// --auth-http validation
+// ---------------------------------------------------------------------------
+
+func TestParseBasicAuthUsers(t *testing.T) {
+	users, err := parseBasicAuthUsers([]string{"alice:secret", "bob:pass:with:colons"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(users) != 2 || users["alice"] != "secret" || users["bob"] != "pass:with:colons" {
+		t.Errorf("users = %v", users)
+	}
+}
+
+// An --auth-type http server with no usable user answers 401 to everything,
+// which is impossible to diagnose from the outside. Refuse to start instead.
+func TestParseBasicAuthUsersRejectsUnusableConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []string
+	}{
+		{"empty list", nil},
+		{"no colon", []string{"alicesecret"}},
+		{"empty user", []string{":secret"}},
+		{"one good one bad", []string{"alice:secret", "bob"}},
+		{"duplicate user", []string{"alice:secret", "alice:other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseBasicAuthUsers(tc.in); err == nil {
+				t.Errorf("parseBasicAuthUsers(%q) = nil error, want an error", tc.in)
+			}
+		})
+	}
+}
+
+// An empty password is legal (some setups use the user name as the only
+// secret), but it must not silently drop the user.
+func TestParseBasicAuthUsersAllowsEmptyPassword(t *testing.T) {
+	users, err := parseBasicAuthUsers([]string{"alice:"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(users) != 1 || users["alice"] != "" {
+		t.Errorf("users = %v", users)
+	}
+}
+
+// multiBasicAuth replaced github.com/goji/httpauth; these tests pin the
+// behaviour that replacement has to keep.
+func TestMultiBasicAuth(t *testing.T) {
+	reached := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := multiBasicAuth(map[string]string{
+		"alice": "secret",
+		"bob":   "hunter2",
+	})(next)
+
+	for _, tc := range []struct {
+		name       string
+		setAuth    bool
+		user, pass string
+		wantStatus int
+	}{
+		{"correct credentials", true, "alice", "secret", http.StatusOK},
+		{"second user", true, "bob", "hunter2", http.StatusOK},
+		{"wrong password", true, "alice", "Secret", http.StatusUnauthorized},
+		{"empty password", true, "alice", "", http.StatusUnauthorized},
+		{"unknown user", true, "mallory", "secret", http.StatusUnauthorized},
+		{"empty user", true, "", "", http.StatusUnauthorized},
+		{"no Authorization header", false, "", "", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reached = false
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if tc.setAuth {
+				req.SetBasicAuth(tc.user, tc.pass)
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+
+			if recorder.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d", recorder.Code, tc.wantStatus)
+			}
+			if want := tc.wantStatus == http.StatusOK; reached != want {
+				t.Errorf("next handler reached = %v, want %v", reached, want)
+			}
+			if tc.wantStatus == http.StatusUnauthorized {
+				if got := recorder.Header().Get("WWW-Authenticate"); got != `Basic realm="Restricted"` {
+					t.Errorf("WWW-Authenticate = %q, want %q", got, `Basic realm="Restricted"`)
+				}
+			}
+		})
+	}
+}
+
+// A malformed Authorization header must be rejected, not panic.
+func TestMultiBasicAuthMalformedHeader(t *testing.T) {
+	handler := multiBasicAuth(map[string]string{"alice": "secret"})(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("next handler must not be reached")
+		}))
+
+	for _, header := range []string{
+		"Bearer sometoken",
+		"Basic !!!not-base64!!!",
+		"Basic " + base64.StdEncoding.EncodeToString([]byte("no-colon-here")),
+		"",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: status = %d, want 401", header, recorder.Code)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// --xheaders / proxyHeaders
+// ---------------------------------------------------------------------------
+
+// proxyHeaders replaced gorilla/handlers.ProxyHeaders. RemoteAddr has to keep
+// its host:port shape, because remoteIP (and therefore the access log) runs
+// net.SplitHostPort on it.
+func TestProxyHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headers    map[string]string
+		remoteAddr string
+		wantAddr   string
+		wantIP     string
+	}{
+		{
+			name:       "single X-Forwarded-For",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "X-Forwarded-For chain uses the left-most entry",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7, 10.0.0.2, 10.0.0.3"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "IPv6 is bracketed so SplitHostPort still works",
+			headers:    map[string]string{"X-Forwarded-For": "2001:db8::1, 10.0.0.2"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "[2001:db8::1]:34567",
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:       "X-Forwarded-For entry carrying a port",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7:1234"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.7:34567",
+			wantIP:     "203.0.113.7",
+		},
+		{
+			name:       "IPv6 entry carrying a port",
+			headers:    map[string]string{"X-Forwarded-For": "[2001:db8::1]:1234"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "[2001:db8::1]:34567",
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:       "X-Real-IP is the fallback",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.9"},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.9:34567",
+			wantIP:     "203.0.113.9",
+		},
+		{
+			name: "a garbage X-Forwarded-For falls through to X-Real-IP",
+			headers: map[string]string{
+				"X-Forwarded-For": "not-an-ip",
+				"X-Real-IP":       "203.0.113.9",
+			},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "203.0.113.9:34567",
+			wantIP:     "203.0.113.9",
+		},
+		{
+			name: "garbage everywhere is ignored, RemoteAddr untouched",
+			headers: map[string]string{
+				"X-Forwarded-For": "evil\nlog line, 10.0.0.2",
+				"X-Real-IP":       "; rm -rf /",
+			},
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "10.0.0.1:34567",
+			wantIP:     "10.0.0.1",
+		},
+		{
+			name:       "no proxy headers at all",
+			headers:    nil,
+			remoteAddr: "10.0.0.1:34567",
+			wantAddr:   "10.0.0.1:34567",
+			wantIP:     "10.0.0.1",
+		},
+		{
+			name:       "RemoteAddr without a port still ends up parsable",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.7"},
+			remoteAddr: "@",
+			wantAddr:   "203.0.113.7:0",
+			wantIP:     "203.0.113.7",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAddr, gotIP string
+			handler := proxyHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAddr, gotIP = r.RemoteAddr, remoteIP(r)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			if gotAddr != tc.wantAddr {
+				t.Errorf("RemoteAddr = %q, want %q", gotAddr, tc.wantAddr)
+			}
+			if gotIP != tc.wantIP {
+				t.Errorf("remoteIP = %q, want %q", gotIP, tc.wantIP)
+			}
+		})
+	}
+}
+
+// Without --xheaders the middleware is not installed at all, so a forged
+// X-Forwarded-For cannot rewrite anything.
+func TestProxyHeadersNotInstalledWithoutXHeaders(t *testing.T) {
+	var gotIP string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIP = remoteIP(r)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.1:34567"
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if gotIP != "10.0.0.1" {
+		t.Errorf("remoteIP = %q, want the real peer 10.0.0.1", gotIP)
 	}
 }

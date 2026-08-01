@@ -201,11 +201,10 @@ func (s *HTTPStaticServer) urlPath(path string) string {
 }
 
 // inlineContentExts are the extensions we are willing to let the browser render
-// in place. Everything else is forced to download, so that an uploaded .html,
-// .svg or .xml can never execute in this origin.
+// in place, with the Content-Type http.ServeFile derives from the extension.
 //
 // Note the deliberate omissions: .html/.htm/.xhtml/.svg/.xml/.xsl are active
-// content, and .js/.css would be pointless to preview anyway.
+// content and must never be rendered in this origin.
 var inlineContentExts = map[string]bool{
 	// images (svg excluded on purpose: it can carry scripts)
 	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
@@ -222,8 +221,79 @@ var inlineContentExts = map[string]bool{
 	".pdf": true,
 }
 
-func shouldServeInline(name string) bool {
-	return inlineContentExts[strings.ToLower(filepath.Ext(name))]
+// textContentExts are source/config/data files a human opens to *read*. They are
+// served inline too, but only ever as text/plain (see dispositionText): if we
+// left the type up to http.ServeFile it would fall back to content sniffing for
+// every extension mime.TypeByExtension does not know, and an uploaded "x.go"
+// starting with "<html>" would come back as text/html - i.e. exactly the stored
+// XSS the attachment rule exists to prevent. nosniff does not help here, it only
+// constrains the browser, not a Content-Type the server itself declares.
+var textContentExts = map[string]bool{
+	// go / c family / jvm / other compiled languages
+	".go": true, ".mod": true, ".sum": true, ".c": true, ".h": true,
+	".cc": true, ".cpp": true, ".cxx": true, ".hpp": true, ".hh": true,
+	".java": true, ".kt": true, ".scala": true, ".rs": true, ".swift": true,
+	".m": true, ".cs": true, ".zig": true,
+	// scripting languages
+	".py": true, ".pyi": true, ".rb": true, ".php": true, ".pl": true,
+	".lua": true, ".sh": true, ".bash": true, ".zsh": true, ".fish": true,
+	".ps1": true, ".bat": true, ".cmd": true, ".r": true, ".tcl": true,
+	// js/ts/css: served as text/plain, so a <script src=...> or <link rel=
+	// stylesheet> pointing here is refused by the browser (nosniff), while a
+	// human can still read the source
+	".js": true, ".mjs": true, ".cjs": true, ".jsx": true, ".ts": true,
+	".tsx": true, ".css": true, ".scss": true, ".less": true,
+	// data / config (xml family stays out: it is active content)
+	".json": true, ".jsonl": true, ".yaml": true, ".yml": true, ".toml": true,
+	".ini": true, ".conf": true, ".cfg": true, ".properties": true,
+	".env": true, ".csv": true, ".tsv": true, ".sql": true,
+	// build systems
+	".mk": true, ".cmake": true, ".gradle": true, ".bazel": true, ".bzl": true,
+	// patches, dotfiles and other extension-only names
+	".diff": true, ".patch": true,
+	".gitignore": true, ".gitattributes": true, ".gitmodules": true,
+	".dockerignore": true, ".editorconfig": true, ".npmrc": true,
+	".rst": true, ".tex": true, ".adoc": true, ".org": true,
+}
+
+// textContentNames covers the well known extension-less files. Matched on the
+// lower-cased base name.
+var textContentNames = map[string]bool{
+	"dockerfile": true, "makefile": true, "gnumakefile": true,
+	"license": true, "licence": true, "copying": true,
+	"readme": true, "changelog": true, "authors": true, "notice": true,
+	"vagrantfile": true, "jenkinsfile": true, "procfile": true,
+}
+
+// disposition describes how a raw file download is returned to the browser.
+type disposition int
+
+const (
+	// dispositionAttachment forces a download. The default for anything we do
+	// not positively recognise, including .html/.svg/.xml and every unknown
+	// extension.
+	dispositionAttachment disposition = iota
+	// dispositionInline renders in place with the type ServeFile picks.
+	dispositionInline
+	// dispositionText renders in place, pinned to text/plain; charset=utf-8.
+	dispositionText
+)
+
+// dispositionFor decides how the named file is served. Extensions and base
+// names are matched case-insensitively.
+func dispositionFor(name string) disposition {
+	base := strings.ToLower(filepath.Base(filepath.FromSlash(name)))
+	ext := filepath.Ext(base)
+	switch {
+	case inlineContentExts[ext]:
+		return dispositionInline
+	case textContentExts[ext]:
+		return dispositionText
+	case ext == "" && textContentNames[base]:
+		return dispositionText
+	default:
+		return dispositionAttachment
+	}
 }
 
 var errOutsideRoot = errors.New("resolved path is outside of the server root")
@@ -339,9 +409,16 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		renderHTML(w, "assets/index.html", s)
 	} else {
-		// Force a download unless the type is explicitly safe to render inline.
-		if r.FormValue("download") == "true" || !shouldServeInline(path) {
+		// Anything we do not positively recognise is forced to download, so that
+		// an uploaded .html/.svg/.xml can never execute in this origin.
+		switch d := dispositionFor(path); {
+		case r.FormValue("download") == "true", d == dispositionAttachment:
 			w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filepath.Base(path)))
+		case d == dispositionText:
+			// Pin the type *before* ServeFile: with Content-Type already set it
+			// skips its own sniffing, which would otherwise happily label a .go
+			// file that starts with "<html>" as text/html.
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		}
 		http.ServeFile(w, r, realPath)
 	}

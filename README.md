@@ -309,7 +309,10 @@ server {
 
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    # 用 $remote_addr 覆盖写，而不是 $proxy_add_x_forwarded_for 追加：
+    # 追加会把客户端自己预置的一段留在链首，而本服务取的正是最左边那一项。
+    # 详见「安全说明 / --xheaders 的信任边界」。
+    proxy_set_header X-Forwarded-For   $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
 
     # 大文件上传必须的两条：
@@ -345,7 +348,11 @@ nginx 再剥一次就对不上了。
 files.example.com {
 	reverse_proxy 127.0.0.1:8200 {
 		# Caddy 默认就会带上 X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host，
-		# 服务端记得加 --xheaders
+		# 服务端记得加 --xheaders。
+		# 下面这行是覆盖写：Caddy 默认是"追加"，客户端预置的一段会留在链首，
+		# 而本服务取最左边那一项。详见「安全说明 / --xheaders 的信任边界」。
+		header_up X-Forwarded-For {remote_host}
+
 		transport http {
 			read_timeout 1h
 			write_timeout 1h
@@ -439,6 +446,40 @@ sudo chown ghs:ghs /srv/pub
 不要让这个账号对自己的 home、`/etc`、systemd unit 目录有写权限。
 配合上面 systemd 单元里的 `ProtectSystem=strict` + `ReadWritePaths` 更稳。
 
+### `--xheaders` 的信任边界
+
+`--xheaders` 会**无条件信任** `X-Forwarded-For` / `X-Real-IP` /
+`X-Forwarded-Proto`：谁发的头就认谁。HTTP 头是客户端可以随便写的，服务端没有
+任何办法区分「反向代理加的」和「客户端自己伪造的」。
+
+所以只要有人**能直连服务端口**，他就能：
+
+- 用 `X-Forwarded-For: 1.2.3.4` 把 access log 里的来源 IP 改成任意值
+- 用 `X-Forwarded-Proto: https` 让服务端以为连接是加密的（影响它生成的
+  下载链接、ipa 安装链接等）
+
+「内网跑 + 反代暴露」也不豁免：只要内网里别的机器能连上这个端口就能伪造。
+
+**开了 `--xheaders`，就必须让服务只监听回环或单个内网地址，由反向代理独占
+访问**，这也是快速开始里 `--addr 127.0.0.1:8200` 那个例子的真正原因——
+不是为了少占端口，是为了让「只有反代能连上」在网络层成立：
+
+```bash
+# 对：只有本机（即反代）连得上，X-Forwarded-* 只可能来自反代
+./gohttpserver --addr 127.0.0.1:8200 --xheaders
+
+# 错：全网可直连，--xheaders 提供的 IP 和协议随便谁都能伪造
+./gohttpserver --addr :8200 --xheaders
+```
+
+反代那边也要把这些头**覆盖写**而不是追加，nginx 用
+`proxy_set_header X-Forwarded-For $remote_addr;`（而不是
+`$proxy_add_x_forwarded_for`），否则客户端预置的一段仍会留在链首——本服务取的
+正是最左边那一项。
+
+做不到独占访问就别开 `--xheaders`：日志里记真实 peer IP 虽然都是反代地址，
+但至少不会骗人。
+
 ### 其它
 
 - 认证只有 **HTTP Basic Auth** 一种。它是明文传密码的，**必须**配 HTTPS
@@ -446,8 +487,17 @@ sudo chown ghs:ghs /srv/pub
   oauth2-proxy 之类的东西
 - `.ghs.yml` 的 token 是长期有效的明文口令，写在服务器上；泄露了就换一个
 - 内网 / Tailscale 里跑是最省事的方案，能不暴露公网就别暴露
-- 上传的 HTML / SVG 不会在本站域名下被当作活动内容执行：非白名单类型一律
-  强制 `Content-Disposition: attachment`，另外带 `nosniff` 和 CSP
+- 上传的 HTML / SVG 不会在本站域名下被当作活动内容执行。原始文件下载分三档：
+  - 图片 / 音视频 / pdf / `.txt` `.md` `.log`：内联，类型按扩展名给
+  - 源码与配置文本（`.go` `.py` `.json` `.yaml` `.sh` `.sql` `.diff`、
+    `Dockerfile` `Makefile` `LICENSE` 等）：内联，但**强制**
+    `Content-Type: text/plain; charset=utf-8`。这一步是必须的——`http.ServeFile`
+    对不认识的扩展名会做内容嗅探，一个以 `<html>` 开头的 `.go` 会被判成
+    `text/html`（`nosniff` 只约束浏览器，管不住服务端自己声明的类型）
+  - 其余一切（`.html` `.svg` `.xml` `.xhtml` `.xsl` 及所有未知扩展名）：强制
+    `Content-Disposition: attachment`
+
+  另外全站带 `nosniff` 和 CSP。任何文件加 `?download=true` 都能强制下载
 
 ## Docker
 
@@ -511,6 +561,10 @@ Bootstrap 3 的老栈。
   `/-/sysinfo`，没带前缀，会 404
 - 上游 `/-/unzip/...`（从 zip 里直接取单个文件）的路由从来没注册过，
   本 fork 已把对应的死代码删掉
+- 上传 zip 自动解压时，解出来的文件权限**照抄 zip 条目里记录的权限**。
+  python `zipfile.writestr()` 造的条目会显式记成 `0600`，所以解出来也是 `0600`
+  ——不是 bug，是刻意保留归档里的原始权限。服务进程自己是属主，读写不受影响；
+  别的账号要读的话自己 `chmod`。（若条目没记权限，则按进程 umask）
 
 ## LICENSE
 

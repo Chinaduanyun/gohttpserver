@@ -21,8 +21,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/goji/httpauth"
-	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
 	"gopkg.in/yaml.v3"
 )
@@ -135,9 +133,60 @@ func (w *statusResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// clientIPFromHeaders extracts the originating client IP from the proxy
+// headers, or "" when there is nothing trustworthy to use.
+//
+// X-Forwarded-For is a chain "client, proxy1, proxy2"; the left-most entry is
+// the original client. Some proxies append a port, so both "1.2.3.4" and
+// "1.2.3.4:5678" / "[::1]:5678" are accepted. Anything net.ParseIP cannot make
+// sense of is ignored, so that a hand-crafted header cannot inject arbitrary
+// text into the access log.
+func clientIPFromHeaders(r *http.Request) string {
+	for _, header := range []string{"X-Forwarded-For", "X-Real-IP"} {
+		v := r.Header.Get(header)
+		if v == "" {
+			continue
+		}
+		candidate := strings.TrimSpace(strings.Split(v, ",")[0])
+		if ip := net.ParseIP(candidate); ip != nil {
+			return ip.String()
+		}
+		// Retry as host:port, which is what some proxies emit.
+		if host, _, err := net.SplitHostPort(candidate); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
+// proxyHeaders rewrites RemoteAddr to the real client IP taken from
+// X-Forwarded-For / X-Real-IP, so that the access log records the client rather
+// than the reverse proxy. Installed only when --xheaders is on.
+//
+// It replaces gorilla/handlers.ProxyHeaders: that whole module (plus its
+// felixge/httpsnoop dependency) was pulled in for this one function, and the
+// scheme half of its job is already done by HTTPStaticServer.requestScheme.
+//
+// The result keeps the host:port shape (net.JoinHostPort also brackets IPv6),
+// because remoteIP and anything else downstream calls net.SplitHostPort on it.
+func proxyHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ip := clientIPFromHeaders(r); ip != "" {
+			port := "0" // the client's source port is unknowable behind a proxy
+			if _, p, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				port = p
+			}
+			r.RemoteAddr = net.JoinHostPort(ip, port)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // remoteIP is the client address as this process sees it. With --xheaders,
-// handlers.ProxyHeaders has already rewritten RemoteAddr to the address taken
-// from X-Forwarded-For / X-Real-IP.
+// proxyHeaders has already rewritten RemoteAddr to the address taken from
+// X-Forwarded-For / X-Real-IP.
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -368,26 +417,86 @@ func corsMiddleware(origins []string) func(http.Handler) http.Handler {
 	}
 }
 
-func multiBasicAuth(auths []string) func(http.Handler) http.Handler {
-	userPassMap := make(map[string]string)
+// authHTTPHint is appended to every --auth-http error, because the failure mode
+// people actually hit is "everything answers 401 and I have no idea why".
+const authHTTPHint = `--auth-type http needs at least one --auth-http user:pass ` +
+	`(repeat the flag for more users), or an equivalent auth.http list in the --conf file`
+
+// parseBasicAuthUsers validates the --auth-http entries and turns them into a
+// user -> password map.
+//
+// This used to silently drop anything without a colon, which combined with an
+// empty list produced a server where every single request failed to
+// authenticate. That is fail-closed, but it is also unexplainable from the
+// outside, so every problem is now a hard startup error instead.
+func parseBasicAuthUsers(auths []string) (map[string]string, error) {
+	userPassMap := make(map[string]string, len(auths))
 	for _, auth := range auths {
-		userpass := strings.SplitN(auth, ":", 2)
-		if len(userpass) == 2 {
-			userPassMap[userpass[0]] = userpass[1]
+		user, pass, ok := strings.Cut(auth, ":")
+		if !ok {
+			return nil, fmt.Errorf("--auth-http %s: missing ':' separator, expected user:pass; %s",
+				strconv.Quote(auth), authHTTPHint)
 		}
+		if user == "" {
+			return nil, fmt.Errorf("--auth-http %s: empty user name, expected user:pass; %s",
+				strconv.Quote(auth), authHTTPHint)
+		}
+		if _, dup := userPassMap[user]; dup {
+			return nil, fmt.Errorf("--auth-http: user %s is configured more than once, "+
+				"remove the duplicate so it is unambiguous which password applies", strconv.Quote(user))
+		}
+		if pass == "" {
+			log.Printf("WARN: --auth-http user %s has an empty password", strconv.Quote(user))
+		}
+		userPassMap[user] = pass
 	}
-	return httpauth.BasicAuth(httpauth.AuthOptions{
-		Realm: "Restricted",
-		AuthFunc: func(user, pass string, request *http.Request) bool {
-			password, ok := userPassMap[user]
-			if !ok {
-				return false
+	if len(userPassMap) == 0 {
+		return nil, fmt.Errorf("no HTTP basic auth user configured: %s", authHTTPHint)
+	}
+	return userPassMap, nil
+}
+
+// basicAuthRealm is sent in the WWW-Authenticate challenge. Kept at the value
+// github.com/goji/httpauth was configured with, so saved browser credentials
+// keep working across the upgrade.
+const basicAuthRealm = "Restricted"
+
+// multiBasicAuth is HTTP Basic Auth against a user -> password map.
+//
+// It replaces github.com/goji/httpauth (unmaintained since 2016). That
+// dependency only ever provided the header plumbing anyway - the actual
+// comparison was already this function's AuthFunc.
+//
+// Passwords are compared as SHA-256 digests so that the memcmp always runs over
+// the same number of bytes regardless of password length, and an unknown user
+// is compared against a fixed decoy digest so that "no such user" and "wrong
+// password" cost the same.
+func multiBasicAuth(userPassMap map[string]string) func(http.Handler) http.Handler {
+	digests := make(map[string][sha256.Size]byte, len(userPassMap))
+	for user, pass := range userPassMap {
+		digests[user] = sha256.Sum256([]byte(pass))
+	}
+	decoy := sha256.Sum256([]byte("gohttpserver: no such user"))
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, hasAuth := r.BasicAuth()
+			want, known := digests[user]
+			if !known {
+				want = decoy
 			}
-			givenPass := sha256.Sum256([]byte(pass))
-			requiredPass := sha256.Sum256([]byte(password))
-			return subtle.ConstantTimeCompare(givenPass[:], requiredPass[:]) == 1
-		},
-	})
+			got := sha256.Sum256([]byte(pass))
+			// Both operands are evaluated before the branch on purpose: the
+			// comparison must happen even for an unknown user.
+			match := subtle.ConstantTimeCompare(got[:], want[:])
+			if hasAuth && known && match == 1 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q", basicAuthRealm))
+			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		})
+	}
 }
 
 func main() {
@@ -409,6 +518,22 @@ func main() {
 		fmt.Printf("--- config ---\n%s\n", string(data))
 	}
 	log.SetFlags(log.Lshortfile | log.LstdFlags)
+
+	// Validate the auth configuration up front: a typo here has to fail before
+	// the server starts announcing itself, not turn into a wall of 401s.
+	var basicAuthUsers map[string]string
+	switch gcfg.Auth.Type {
+	case "":
+		// no authentication
+	case "http":
+		basicAuthUsers, err = parseBasicAuthUsers(gcfg.Auth.HTTP)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("http basic auth enabled for %d user(s)", len(basicAuthUsers))
+	default:
+		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
+	}
 
 	// make sure prefix matches: ^/.*[^/]$
 	gcfg.Prefix = fixPrefix(gcfg.Prefix)
@@ -469,18 +594,13 @@ func main() {
 		hdlr = corsMiddleware(origins)(hdlr)
 	}
 
-	// HTTP Basic Authentication
-	switch gcfg.Auth.Type {
-	case "":
-		// no authentication
-	case "http":
-		hdlr = multiBasicAuth(gcfg.Auth.HTTP)(hdlr)
-	default:
-		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
+	// HTTP Basic Authentication (already validated above)
+	if basicAuthUsers != nil {
+		hdlr = multiBasicAuth(basicAuthUsers)(hdlr)
 	}
 
 	if gcfg.XHeaders {
-		hdlr = handlers.ProxyHeaders(hdlr)
+		hdlr = proxyHeaders(hdlr)
 	}
 
 	mainRouter := mux.NewRouter()
