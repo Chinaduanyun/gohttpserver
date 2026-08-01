@@ -158,8 +158,12 @@
 
   function adoptTokenFromURL() {
     var token = queryParam('token');
-    if (!token) { return; }
-    try { sessionStorage.setItem(TOKEN_KEY, token); } catch (e) { /* ignore */ }
+    if (token === null) { return; }
+    try {
+      // ?token= with an empty value forgets the stored token again.
+      if (token === '') { sessionStorage.removeItem(TOKEN_KEY); }
+      else { sessionStorage.setItem(TOKEN_KEY, token); }
+    } catch (e) { /* ignore */ }
     var url = new URL(location.href);
     url.searchParams.delete('token');
     history.replaceState(history.state, '', url.pathname + url.search + url.hash);
@@ -366,7 +370,13 @@
     if (which === 'error') { $('state-error-text').textContent = message || 'Failed to load this directory.'; }
   }
 
+  // Bumped on every navigation. Any response that comes back with a stale
+  // generation is dropped: without this, a slow README.md fetch could re-open
+  // the preview panel of a directory the user already left.
+  var loadGeneration = 0;
+
   function loadListing() {
+    var gen = ++loadGeneration;
     state.search = queryParam('search') || '';
     var searchInput = $('search-input');
     if (searchInput) { searchInput.value = state.search; }
@@ -385,16 +395,16 @@
     countEl.textContent = '';
     renderBreadcrumb();
 
-    var url = currentListingURL();
-    requestJSON(url).then(function (res) {
-      if (url !== currentListingURL()) { return; }   // a newer navigation won
+    requestJSON(currentListingURL()).then(function (res) {
+      if (gen !== loadGeneration) { return; }   // a newer navigation won
       state.loading = false;
       state.files = Array.isArray(res.files) ? res.files : [];
       state.auth = res.auth || { upload: false, delete: false };
       applyAuth();
       renderListing();
-      loadReadme();
+      loadReadme(gen);
     }).catch(function (err) {
+      if (gen !== loadGeneration) { return; }
       state.loading = false;
       state.files = [];
       setPanelState('error', err.message);
@@ -725,7 +735,7 @@
     return frag;
   }
 
-  function loadReadme() {
+  function loadReadme(gen) {
     var preview = $('preview');
     var readme = state.files.filter(function (f) {
       return f.type === 'file' && f.name === 'README.md';
@@ -737,11 +747,13 @@
     request(itemURL('README.md')).then(function (res) {
       return res.text();
     }).then(function (text) {
+      if (gen !== loadGeneration) { return; }
       $('preview-title').textContent = 'README.md';
       $('preview-icon').className = 'fa fa-file-text-o';
       $('preview-body').replaceChildren(sanitizeHTML(markdownConverter().makeHtml(text)));
       preview.hidden = false;
     }).catch(function () {
+      if (gen !== loadGeneration) { return; }
       preview.hidden = true;
     });
   }
@@ -762,6 +774,7 @@
     requestJSON(path + '?op=info').then(function (info) {
       $('preview-title').textContent = info.name + ' · ' + formatBytes(info.size);
       $('preview-icon').className = 'fa ' + iconFor({ type: 'file', name: info.name });
+      $('preview-body').replaceChildren();
       preview.hidden = false;
       return request(path).then(function (res) { return res.text(); }).then(function (text) {
         var host = $('preview-body');

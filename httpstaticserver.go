@@ -30,7 +30,12 @@ import (
 
 const YAMLCONF = ".ghs.yml"
 
-const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
+// contentSecurityPolicy no longer needs 'unsafe-inline': every page served from
+// assets/ loads its JavaScript and CSS from separate files, and the values the
+// server injects (title, theme, plist link, ...) travel through data-*
+// attributes instead of an inline <script>. Dropping 'unsafe-inline' is what
+// makes the CSP an actual XSS mitigation rather than decoration.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
 
 type ApkInfo struct {
 	PackageName  string `json:"packageName"`

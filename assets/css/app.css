@@ -1080,19 +1080,17 @@ dialog::backdrop {
     border: 0;
   }
 
-  .col-size,
-  .col-time {
+  /* The `table.listing td` rule above is more specific than a bare class, so
+   * these have to be qualified or they stay display:block. */
+  table.listing td.col-size,
+  table.listing td.col-time {
     display: inline-block;
     width: auto;
     margin: 3px 14px 0 0;
     font-size: .8rem;
   }
 
-  .col-time {
-    display: inline-block;
-  }
-
-  .col-actions {
+  table.listing td.col-actions {
     width: auto;
     text-align: left;
     margin-top: 8px;
