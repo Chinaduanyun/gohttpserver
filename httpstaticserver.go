@@ -171,8 +171,40 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 
 func (s *HTTPStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Defense-in-depth for uploaded content and README previews.
-	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+	header := w.Header()
+	header.Set("Content-Security-Policy", contentSecurityPolicy)
+	// Without nosniff a browser may sniff an uploaded file as HTML/SVG and run
+	// it as active content in this origin.
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("X-Frame-Options", "DENY")
 	s.m.ServeHTTP(w, r)
+}
+
+// inlineContentExts are the extensions we are willing to let the browser render
+// in place. Everything else is forced to download, so that an uploaded .html,
+// .svg or .xml can never execute in this origin.
+//
+// Note the deliberate omissions: .html/.htm/.xhtml/.svg/.xml/.xsl are active
+// content, and .js/.css would be pointless to preview anyway.
+var inlineContentExts = map[string]bool{
+	// images (svg excluded on purpose: it can carry scripts)
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".bmp": true, ".ico": true, ".avif": true, ".tiff": true,
+	// video / audio - the built-in player streams these from their raw URL,
+	// an attachment disposition would break playback
+	".mp4": true, ".webm": true, ".ogv": true, ".mov": true, ".m4v": true,
+	".mkv": true, ".avi": true,
+	".mp3": true, ".wav": true, ".ogg": true, ".oga": true, ".m4a": true,
+	".flac": true, ".aac": true,
+	// plain text
+	".txt": true, ".md": true, ".log": true,
+	// pdf renders in the browser's sandboxed viewer
+	".pdf": true,
+}
+
+func shouldServeInline(name string) bool {
+	return inlineContentExts[strings.ToLower(filepath.Ext(name))]
 }
 
 var errOutsideRoot = errors.New("resolved path is outside of the server root")
@@ -288,7 +320,8 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		renderHTML(w, "assets/index.html", s)
 	} else {
-		if r.FormValue("download") == "true" {
+		// Force a download unless the type is explicitly safe to render inline.
+		if r.FormValue("download") == "true" || !shouldServeInline(path) {
 			w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filepath.Base(path)))
 		}
 		http.ServeFile(w, r, realPath)
