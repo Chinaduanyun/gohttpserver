@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
 	"log"
@@ -19,7 +21,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/alecthomas/kingpin"
 	accesslog "github.com/codeskyblue/go-accesslog"
 	"github.com/goji/httpauth"
 	"github.com/gorilla/handlers"
@@ -28,22 +29,22 @@ import (
 )
 
 type Configure struct {
-	Conf            *os.File `yaml:"-"`
-	Addr            string   `yaml:"addr"`
-	Port            int      `yaml:"port"`
-	Root            string   `yaml:"root"`
-	Prefix          string   `yaml:"prefix"`
-	HTTPAuth        string   `yaml:"httpauth"`
-	Cert            string   `yaml:"cert"`
-	Key             string   `yaml:"key"`
-	Theme           string   `yaml:"theme"`
-	XHeaders        bool     `yaml:"xheaders"`
-	Upload          bool     `yaml:"upload"`
-	Delete          bool     `yaml:"delete"`
-	PlistProxy      string   `yaml:"plistproxy"`
-	Title           string   `yaml:"title"`
-	Debug           bool     `yaml:"debug"`
-	GoogleTrackerID string   `yaml:"google-tracker-id"`
+	Conf            string `yaml:"-"`
+	Addr            string `yaml:"addr"`
+	Port            int    `yaml:"port"`
+	Root            string `yaml:"root"`
+	Prefix          string `yaml:"prefix"`
+	HTTPAuth        string `yaml:"httpauth"`
+	Cert            string `yaml:"cert"`
+	Key             string `yaml:"key"`
+	Theme           string `yaml:"theme"`
+	XHeaders        bool   `yaml:"xheaders"`
+	Upload          bool   `yaml:"upload"`
+	Delete          bool   `yaml:"delete"`
+	PlistProxy      string `yaml:"plistproxy"`
+	Title           string `yaml:"title"`
+	Debug           bool   `yaml:"debug"`
+	GoogleTrackerID string `yaml:"google-tracker-id"`
 	Auth            struct {
 		Type string   `yaml:"type"` // http
 		HTTP []string `yaml:"http"`
@@ -138,62 +139,126 @@ func versionMessage() string {
 	return buf.String()
 }
 
-func parseFlags() error {
-	// initial default conf
-	gcfg.Root = "./"
-	gcfg.Port = 8000
-	gcfg.Addr = ""
-	gcfg.Theme = "black"
+// stringsFlag is a repeatable string option, ie --auth-http a:1 --auth-http b:2.
+// The standard flag package has no equivalent built in.
+type stringsFlag []string
+
+func (s *stringsFlag) String() string { return strings.Join(*s, ",") }
+
+func (s *stringsFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// errVersionRequested is returned by parseArgs for --version, so that the
+// parsing code stays free of os.Exit and remains testable.
+var errVersionRequested = errors.New("version requested")
+
+// defaultConfigure holds the built-in defaults, ie what you get with no flags
+// and no config file.
+func defaultConfigure() Configure {
+	cfg := Configure{}
+	cfg.Root = "./"
+	cfg.Port = 8000
+	cfg.Addr = ""
+	cfg.Theme = "black"
 	// Both of these default to empty on purpose. Upstream used to default to the
 	// original author's Google Analytics account and to a long dead heroku
 	// plistproxy instance, i.e. a private file server would report its traffic
 	// and leak its URLs/file paths to third parties out of the box.
-	gcfg.PlistProxy = ""
-	gcfg.GoogleTrackerID = ""
-	gcfg.Title = "Go HTTP File Server"
-	gcfg.DeepPathMaxDepth = 5
-	gcfg.NoIndex = false
-	gcfg.MaxUploadSize = "1GB"
+	cfg.PlistProxy = ""
+	cfg.GoogleTrackerID = ""
+	cfg.Title = "Go HTTP File Server"
+	cfg.DeepPathMaxDepth = 5
+	cfg.NoIndex = false
+	cfg.MaxUploadSize = "1GB"
+	return cfg
+}
 
-	kingpin.HelpFlag.Short('h')
-	kingpin.Version(versionMessage())
-	kingpin.Flag("conf", "config file path, yaml format").FileVar(&gcfg.Conf)
-	kingpin.Flag("root", "root directory, default ./").Short('r').StringVar(&gcfg.Root)
-	kingpin.Flag("prefix", "url prefix, eg /foo").StringVar(&gcfg.Prefix)
-	kingpin.Flag("port", "listen port, default 8000").IntVar(&gcfg.Port)
-	kingpin.Flag("addr", "listen address, eg 127.0.0.1:8000").Short('a').StringVar(&gcfg.Addr)
-	kingpin.Flag("cert", "tls cert.pem path").StringVar(&gcfg.Cert)
-	kingpin.Flag("key", "tls key.pem path").StringVar(&gcfg.Key)
-	kingpin.Flag("auth-type", "Auth type <http>").StringVar(&gcfg.Auth.Type)
-	kingpin.Flag("auth-http", "HTTP basic auth (ex: user:pass)").StringsVar(&gcfg.Auth.HTTP)
-	kingpin.Flag("theme", "web theme, one of <black|green>").StringVar(&gcfg.Theme)
-	kingpin.Flag("upload", "enable upload support").BoolVar(&gcfg.Upload)
-	kingpin.Flag("delete", "enable delete support").BoolVar(&gcfg.Delete)
-	kingpin.Flag("xheaders", "used when behide nginx").BoolVar(&gcfg.XHeaders)
-	kingpin.Flag("debug", "enable debug mode").BoolVar(&gcfg.Debug)
-	kingpin.Flag("plistproxy", "plist proxy when server is not https, empty (default) disables it").Short('p').StringVar(&gcfg.PlistProxy)
-	kingpin.Flag("title", "server title").StringVar(&gcfg.Title)
-	kingpin.Flag("google-tracker-id", "Google Analytics tracker id, empty (default) disables it").StringVar(&gcfg.GoogleTrackerID)
-	kingpin.Flag("deep-path-max-depth", "set to -1 to not combine dirs").IntVar(&gcfg.DeepPathMaxDepth)
-	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
-	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
-	kingpin.Flag("cors", "comma separated list of allowed CORS origins, eg https://a.com,https://b.com; empty (default) disables CORS entirely").StringVar(&gcfg.CORS)
-	kingpin.Flag("follow-symlinks", "follow symlinks that point outside the root directory (unsafe, default false)").BoolVar(&gcfg.FollowSymlinks)
-	kingpin.Flag("readonly", "force upload and delete off, overriding every other setting including .ghs.yml").BoolVar(&gcfg.ReadOnly)
+// newFlagSet binds every command line option to cfg. authHTTP is kept out of
+// cfg because it is repeatable and therefore has to be reset between the two
+// parsing passes (see parseArgs).
+func newFlagSet(cfg *Configure, authHTTP *stringsFlag, showVersion *bool) *flag.FlagSet {
+	fs := flag.NewFlagSet("gohttpserver", flag.ContinueOnError)
 
-	kingpin.Parse() // first parse conf
+	fs.StringVar(&cfg.Conf, "conf", cfg.Conf, "config file path, yaml format")
+	fs.StringVar(&cfg.Root, "root", cfg.Root, "root directory")
+	fs.StringVar(&cfg.Root, "r", cfg.Root, "shorthand for --root")
+	fs.StringVar(&cfg.Prefix, "prefix", cfg.Prefix, "url prefix, eg /foo")
+	fs.IntVar(&cfg.Port, "port", cfg.Port, "listen port")
+	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address, eg 127.0.0.1:8000 (overrides --port)")
+	fs.StringVar(&cfg.Addr, "a", cfg.Addr, "shorthand for --addr")
+	fs.StringVar(&cfg.Cert, "cert", cfg.Cert, "tls cert.pem path")
+	fs.StringVar(&cfg.Key, "key", cfg.Key, "tls key.pem path")
+	fs.StringVar(&cfg.Auth.Type, "auth-type", cfg.Auth.Type, "auth type, only <http> (basic auth) is supported")
+	fs.Var(authHTTP, "auth-http", "HTTP basic auth (ex: user:pass), repeatable")
+	fs.StringVar(&cfg.Theme, "theme", cfg.Theme, "web theme, one of <black|green>")
+	fs.BoolVar(&cfg.Upload, "upload", cfg.Upload, "enable upload support")
+	fs.BoolVar(&cfg.Delete, "delete", cfg.Delete, "enable delete support")
+	fs.BoolVar(&cfg.XHeaders, "xheaders", cfg.XHeaders, "trust X-Forwarded-* headers, use only behind a reverse proxy")
+	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "enable debug mode")
+	fs.StringVar(&cfg.PlistProxy, "plistproxy", cfg.PlistProxy, "plist proxy when server is not https, empty (default) disables it")
+	fs.StringVar(&cfg.PlistProxy, "p", cfg.PlistProxy, "shorthand for --plistproxy")
+	fs.StringVar(&cfg.Title, "title", cfg.Title, "server title")
+	fs.StringVar(&cfg.GoogleTrackerID, "google-tracker-id", cfg.GoogleTrackerID, "Google Analytics tracker id, empty (default) disables it")
+	fs.IntVar(&cfg.DeepPathMaxDepth, "deep-path-max-depth", cfg.DeepPathMaxDepth, "set to -1 to not combine dirs")
+	fs.BoolVar(&cfg.NoIndex, "no-index", cfg.NoIndex, "disable indexing")
+	fs.StringVar(&cfg.MaxUploadSize, "max-upload-size", cfg.MaxUploadSize, "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited")
+	fs.StringVar(&cfg.CORS, "cors", cfg.CORS, "comma separated list of allowed CORS origins, eg https://a.com,https://b.com; empty (default) disables CORS entirely")
+	fs.BoolVar(&cfg.FollowSymlinks, "follow-symlinks", cfg.FollowSymlinks, "follow symlinks that point outside the root directory (unsafe, default false)")
+	fs.BoolVar(&cfg.ReadOnly, "readonly", cfg.ReadOnly, "force upload and delete off, overriding every other setting including .ghs.yml")
+	fs.BoolVar(showVersion, "version", false, "print version information and exit")
 
-	if gcfg.Conf != nil {
-		defer func() {
-			kingpin.Parse() // command line priority high than conf
-		}()
-		ymlData, err := ioutil.ReadAll(gcfg.Conf)
-		if err != nil {
-			return err
-		}
-		return yaml.Unmarshal(ymlData, &gcfg)
+	fs.Usage = func() {
+		out := fs.Output()
+		fmt.Fprintf(out, "gohttpserver - a simple HTTP file server\n\nUsage: gohttpserver [options]\n\nOptions (both -flag and --flag are accepted):\n")
+		fs.PrintDefaults()
 	}
-	return nil
+	return fs
+}
+
+// parseArgs turns a command line into a Configure.
+//
+// Precedence is: command line > --conf yaml file > built-in defaults. It is
+// implemented with two passes over the same FlagSet: the first one only tells
+// us whether a config file was given, the file is then merged on top, and the
+// second pass re-applies the flags that were actually present on the command
+// line (flag.Parse only writes the options it sees, so untouched fields keep
+// the value coming from the file).
+func parseArgs(args []string) (*Configure, error) {
+	cfg := defaultConfigure()
+	var authHTTP stringsFlag
+	var showVersion bool
+
+	fs := newFlagSet(&cfg, &authHTTP, &showVersion)
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if showVersion {
+		return nil, errVersionRequested
+	}
+	if fs.NArg() > 0 {
+		fs.Usage()
+		return nil, fmt.Errorf("unexpected argument %s (this program takes options only)", strconv.Quote(fs.Arg(0)))
+	}
+
+	if cfg.Conf != "" {
+		ymlData, err := ioutil.ReadFile(cfg.Conf)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal(ymlData, &cfg); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", strconv.Quote(cfg.Conf), err)
+		}
+		authHTTP = nil // the command line values are re-collected below
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+	}
+	if len(authHTTP) > 0 {
+		cfg.Auth.HTTP = authHTTP
+	}
+	return &cfg, nil
 }
 
 func fixPrefix(prefix string) string {
@@ -269,9 +334,19 @@ func multiBasicAuth(auths []string) func(http.Handler) http.Handler {
 }
 
 func main() {
-	if err := parseFlags(); err != nil {
+	cfg, err := parseArgs(os.Args[1:])
+	if err != nil {
+		switch {
+		case errors.Is(err, errVersionRequested):
+			fmt.Println(versionMessage())
+			os.Exit(0)
+		case errors.Is(err, flag.ErrHelp):
+			os.Exit(0) // usage has already been printed by the flag package
+		}
 		log.Fatal(err)
 	}
+	gcfg = *cfg
+
 	if gcfg.Debug {
 		data, _ := yaml.Marshal(gcfg)
 		fmt.Printf("--- config ---\n%s\n", string(data))
