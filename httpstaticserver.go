@@ -58,7 +58,6 @@ type HTTPStaticServer struct {
 	Theme            string
 	PlistProxy       string
 	GoogleTrackerID  string
-	AuthType         string
 	DeepPathMaxDepth int
 	NoIndex          bool
 
@@ -493,11 +492,14 @@ type AccessTable struct {
 // permissions. Every field is json:"-": this struct is server side
 // configuration read from .ghs.yml and must never reach a client.
 type UserControl struct {
-	Email string `yaml:"email" json:"-"`
-	// Access bool
 	Upload bool   `yaml:"upload" json:"-"`
 	Delete bool   `yaml:"delete" json:"-"`
 	Token  string `yaml:"token" json:"-"`
+}
+
+// requestToken extracts the upload/delete token from the request.
+func requestToken(r *http.Request) string {
+	return r.FormValue("token")
 }
 
 type AccessConf struct {
@@ -535,54 +537,39 @@ func (c *AccessConf) canAccess(fileName string) bool {
 	return true
 }
 
-func (c *AccessConf) canDelete(r *http.Request) bool {
-	session, err := store.Get(r, defaultSessionName)
-	if err != nil {
-		return c.Delete
+// findUserByToken returns the .ghs.yml user rule matching token, if any.
+func (c *AccessConf) findUserByToken(token string) *UserControl {
+	if token == "" {
+		return nil
 	}
-	val := session.Values["user"]
-	if val == nil {
-		return c.Delete
-	}
-	userInfo := val.(*UserInfo)
-	for _, rule := range c.Users {
-		if rule.Email == userInfo.Email {
-			return rule.Delete
+	for i := range c.Users {
+		rule := &c.Users[i]
+		if rule.Token == "" {
+			continue
 		}
+		if rule.Token == token {
+			return rule
+		}
+	}
+	return nil
+}
+
+func (c *AccessConf) canDelete(r *http.Request) bool {
+	if rule := c.findUserByToken(requestToken(r)); rule != nil {
+		return rule.Delete
 	}
 	return c.Delete
 }
 
 func (c *AccessConf) canUploadByToken(token string) bool {
-	for _, rule := range c.Users {
-		if rule.Token == token {
-			return rule.Upload
-		}
+	if rule := c.findUserByToken(token); rule != nil {
+		return rule.Upload
 	}
 	return c.Upload
 }
 
 func (c *AccessConf) canUpload(r *http.Request) bool {
-	token := r.FormValue("token")
-	if token != "" {
-		return c.canUploadByToken(token)
-	}
-	session, err := store.Get(r, defaultSessionName)
-	if err != nil {
-		return c.Upload
-	}
-	val := session.Values["user"]
-	if val == nil {
-		return c.Upload
-	}
-	userInfo := val.(*UserInfo)
-
-	for _, rule := range c.Users {
-		if rule.Email == userInfo.Email {
-			return rule.Upload
-		}
-	}
-	return c.Upload
+	return c.canUploadByToken(requestToken(r))
 }
 
 func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {

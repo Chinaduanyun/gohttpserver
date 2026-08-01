@@ -27,7 +27,7 @@ Tested with go-1.16
 1. [x] All assets package to Standalone binary
 1. [x] Different file type different icon
 1. [x] Support show or hide hidden files
-1. [x] Upload support (auth by token or session)
+1. [x] Upload support (auth by token)
 1. [x] README.md preview
 1. [x] HTTP Basic Auth
 1. [x] Partial reload pages when directory change
@@ -97,14 +97,6 @@ $ docker run -it --rm -p 8000:8000 -v $PWD:/app/public --name gohttpserver \
   --auth-type http --auth-http username1:password1 --auth-http username2:password2
 ```
 
-Share current directory with openid auth. (Works only in netease company.)
-
-```bash
-$ docker run -it --rm -p 8000:8000 -v $PWD:/app/public --name gohttpserver \
-  codeskyblue/gohttpserver \
-  --auth-type openid
-```
-
 To build image yourself, please change the PWD to the root of this repo.
 
 ```bash
@@ -119,29 +111,11 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --auth-type http --auth-http username1:password1 --auth-http username2:password2
   ```
 
-- Use openid auth
-
-  ```sh
-  $ gohttpserver --auth-type openid --auth-openid https://login.example-hostname.com/openid/
-  ```
-
-- Use oauth2-proxy with
-
-  ```sh
-  $ gohttpserver --auth-type oauth2-proxy
-  ```
-  You can configure to let a http reverse proxy handling authentication. 
-  When using oauth2-proxy, the backend will use identification info from request headers `X-Auth-Request-Email` as userId and `X-Auth-Request-Fullname` as user's display name. 
-  Please config your oauth2 reverse proxy yourself.
-  More about [oauth2-proxy](https://github.com/oauth2-proxy/oauth2-proxy).
-  
-  All required headers list as following.
-
-  |header|value|
-  |---|---|
-  |X-Auth-Request-Email| userId |
-  |X-Auth-Request-Fullname| user's display name(urlencoded) |
-  |X-Auth-Request-User| user's nickname (mostly email prefix) |
+  > Basic auth is the only supported authentication method. The former
+  > `openid` / `oauth2-proxy` modes were removed: their routes were registered
+  > on `http.DefaultServeMux` which the server never mounted, so they always
+  > returned 404 while making the server look authenticated. Put the server
+  > behind a reverse proxy (nginx/caddy/oauth2-proxy) if you need SSO.
 
 - Enable upload
 
@@ -163,15 +137,17 @@ Add access rule by creating a `.ghs.yml` file under a sub-directory. An example:
 upload: false
 delete: false
 users:
-- email: "codeskyblue@codeskyblue.com"
+- token: 4567gf8asydhf293r23r
   delete: true
   upload: true
-  token: 4567gf8asydhf293r23r
 ```
 
-In this case, if openid auth is enabled and user "codeskyblue@codeskyblue.com" has logged in, he/she can delete/upload files under the directory where the `.ghs.yml` file exits.
+In this case, a request carrying that token can delete/upload files under the
+directory where the `.ghs.yml` file exists, even though `upload`/`delete` are
+globally false. The `users` section is pure token authorization; the removed
+`email` field only ever worked together with the (now deleted) OpenID login.
 
-`token` is used for upload. see [upload with curl](#upload-with-curl)
+see [upload with curl](#upload-with-curl)
 
 For example, in the following directory hierarchy, users can delete/uploade files in directory `foo`, but he/she cannot do this in directory `bar`.
 
