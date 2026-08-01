@@ -496,6 +496,133 @@ func TestSecurityHeadersAndDisposition(t *testing.T) {
 	}
 }
 
+// Text and source files are readable in the browser again, but only ever as
+// text/plain: a .go file whose *content* is HTML must not be sniffed into
+// text/html, which would turn an upload into stored XSS.
+func TestTextFilesServedInlineAsPlainText(t *testing.T) {
+	root := t.TempDir()
+	const htmlPayload = "<html><script>alert(1)</script></html>"
+	files := map[string]string{
+		"evil.go":      htmlPayload,
+		"data.json":    `{"a":1}`,
+		"Dockerfile":   "FROM scratch\n",
+		"Makefile":     "all:\n\techo hi\n",
+		"LICENSE":      "MIT\n",
+		".gitignore":   "*.o\n",
+		"deploy.sh":    "#!/bin/sh\necho hi\n",
+		"schema.sql":   "select 1;\n",
+		"conf.yaml":    "a: 1\n",
+		"app.py":       htmlPayload,
+		"notes.diff":   "--- a\n+++ b\n",
+		"page.html":    htmlPayload,
+		"drawing.svg":  `<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>`,
+		"feed.xml":     "<rss></rss>",
+		"archive.tar":  "junk",
+		"unknown.zzz":  htmlPayload,
+		"photo.png":    "not really a png",
+		"readme.txt":   "hello",
+		"CHANGELOG.md": "# hi",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	const plain = "text/plain; charset=utf-8"
+	for _, tc := range []struct {
+		name           string
+		wantAttachment bool
+		wantType       string // "" means "do not check"
+	}{
+		// text/code: inline, pinned to text/plain
+		{"evil.go", false, plain},
+		{"app.py", false, plain},
+		{"data.json", false, plain},
+		{"Dockerfile", false, plain},
+		{"Makefile", false, plain},
+		{"LICENSE", false, plain},
+		{".gitignore", false, plain},
+		{"deploy.sh", false, plain},
+		{"schema.sql", false, plain},
+		{"conf.yaml", false, plain},
+		{"notes.diff", false, plain},
+		// active content and unknown types: still forced to download
+		{"page.html", true, ""},
+		{"drawing.svg", true, ""},
+		{"feed.xml", true, ""},
+		{"archive.tar", true, ""},
+		{"unknown.zzz", true, ""},
+		// pre-existing inline list keeps its own types
+		{"photo.png", false, "image/png"},
+		{"readme.txt", false, plain},
+		{"CHANGELOG.md", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/"+tc.name, nil))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("GET /%s = %d, want 200", tc.name, recorder.Code)
+			}
+			cd := recorder.Header().Get("Content-Disposition")
+			gotAttachment := strings.HasPrefix(cd, "attachment")
+			if gotAttachment != tc.wantAttachment {
+				t.Errorf("Content-Disposition = %q, want attachment = %v", cd, tc.wantAttachment)
+			}
+			ct := recorder.Header().Get("Content-Type")
+			// Anything rendered in place must never be typed as HTML. (An
+			// attachment may still be sniffed into text/html by ServeFile - the
+			// download disposition is what stops it from executing there.)
+			if !tc.wantAttachment && strings.Contains(strings.ToLower(ct), "html") {
+				t.Errorf("Content-Type = %q, an inline file must never be typed as HTML", ct)
+			}
+			if tc.wantType != "" && ct != tc.wantType {
+				t.Errorf("Content-Type = %q, want %q", ct, tc.wantType)
+			}
+			if !tc.wantAttachment && recorder.Body.String() != files[tc.name] {
+				t.Errorf("body = %q, want %q", recorder.Body.String(), files[tc.name])
+			}
+		})
+	}
+}
+
+// ?download=true overrides the inline decision for every type.
+func TestDownloadParamForcesAttachment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/main.go?download=true", nil))
+	if cd := recorder.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Errorf("?download=true must force a download, Content-Disposition = %q", cd)
+	}
+}
+
+func TestDispositionFor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want disposition
+	}{
+		{"a.PNG", dispositionInline},
+		{"a.Go", dispositionText},
+		{"sub/dir/DOCKERFILE", dispositionText},
+		{"Dockerfile.dev", dispositionAttachment}, // ".dev" is not a text ext
+		{"noextension", dispositionAttachment},
+		{"a.html", dispositionAttachment},
+		{"a.xhtml", dispositionAttachment},
+		{"a.xsl", dispositionAttachment},
+		{"", dispositionAttachment},
+	} {
+		if got := dispositionFor(tc.name); got != tc.want {
+			t.Errorf("dispositionFor(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // P1-9: the access log must not record secrets
 // ---------------------------------------------------------------------------
