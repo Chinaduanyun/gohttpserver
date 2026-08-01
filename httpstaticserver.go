@@ -489,19 +489,30 @@ type AccessTable struct {
 	Allow bool   `yaml:"allow"`
 }
 
+// UserControl is a per-token override of the directory level upload/delete
+// permissions. Every field is json:"-": this struct is server side
+// configuration read from .ghs.yml and must never reach a client.
 type UserControl struct {
-	Email string
+	Email string `yaml:"email" json:"-"`
 	// Access bool
-	Upload bool
-	Delete bool
-	Token  string
+	Upload bool   `yaml:"upload" json:"-"`
+	Delete bool   `yaml:"delete" json:"-"`
+	Token  string `yaml:"token" json:"-"`
 }
 
 type AccessConf struct {
 	Upload       bool          `yaml:"upload" json:"upload"`
 	Delete       bool          `yaml:"delete" json:"delete"`
-	Users        []UserControl `yaml:"users" json:"users"`
-	AccessTables []AccessTable `yaml:"accessTables"`
+	Users        []UserControl `yaml:"users" json:"-"`
+	AccessTables []AccessTable `yaml:"accessTables" json:"-"`
+}
+
+// AuthInfo is the only authorization information ever sent to the browser:
+// whether *this* request is allowed to upload / delete. The rules themselves
+// (tokens included) stay on the server.
+type AuthInfo struct {
+	Upload bool `json:"upload"`
+	Delete bool `json:"delete"`
 }
 
 var reCache = make(map[string]*regexp.Regexp)
@@ -579,8 +590,10 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	realPath := s.getRealPath(r)
 	search := r.FormValue("search")
 	auth := s.readAccessConf(realPath)
-	auth.Upload = auth.canUpload(r)
-	auth.Delete = auth.canDelete(r)
+	authInfo := AuthInfo{
+		Upload: auth.canUpload(r),
+		Delete: auth.canDelete(r),
+	}
 	maxDepth := s.DeepPathMaxDepth
 
 	// path string -> info os.FileInfo
@@ -640,7 +653,7 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 
 	data, _ := json.Marshal(map[string]interface{}{
 		"files": lrs,
-		"auth":  auth,
+		"auth":  authInfo,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
