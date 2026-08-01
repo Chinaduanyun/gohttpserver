@@ -492,11 +492,20 @@ func parseApkInfo(path string) (ai *ApkInfo) {
 	if err != nil {
 		return
 	}
+	defer apkf.Close() // the old androidbinary had no Close, so this used to leak
+
 	ai = &ApkInfo{}
 	ai.MainActivity, _ = apkf.MainActivity()
 	ai.PackageName = apkf.PackageName()
-	ai.Version.Code = apkf.Manifest().VersionCode
-	ai.Version.Name = apkf.Manifest().VersionName
+	// Since androidbinary v1 these are resource references rather than plain
+	// values; Int32()/String() resolve them (and report unresolvable ones).
+	manifest := apkf.Manifest()
+	if code, err := manifest.VersionCode.Int32(); err == nil {
+		ai.Version.Code = int(code)
+	}
+	if name, err := manifest.VersionName.String(); err == nil {
+		ai.Version.Name = name
+	}
 	return
 }
 

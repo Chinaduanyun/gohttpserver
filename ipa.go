@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 
-	goplist "github.com/fork2fix/go-plist"
+	goplist "howett.net/plist"
 )
 
 func parseIPA(path string) (plinfo *plistBundle, err error) {
