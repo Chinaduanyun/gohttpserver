@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regexp"
@@ -45,9 +46,41 @@ type IndexFileItem struct {
 	Info os.FileInfo
 }
 
+// dirSizeCacheTTL bounds how long a computed directory size stays valid.
+// Without it the cache was never invalidated (stale forever) and never pruned
+// (unbounded memory growth).
+const dirSizeCacheTTL = 5 * time.Minute
+
+type dirSizeEntry struct {
+	size     int64
+	cachedAt time.Time
+}
+
 type Directory struct {
-	size  map[string]int64
+	size  map[string]dirSizeEntry
 	mutex *sync.RWMutex
+}
+
+func (d *Directory) get(dir string) (int64, bool) {
+	d.mutex.RLock()
+	entry, ok := d.size[dir]
+	d.mutex.RUnlock()
+	if !ok || time.Since(entry.cachedAt) > dirSizeCacheTTL {
+		return 0, false
+	}
+	return entry.size, true
+}
+
+func (d *Directory) set(dir string, size int64) {
+	d.mutex.Lock()
+	d.size[dir] = dirSizeEntry{size: size, cachedAt: time.Now()}
+	d.mutex.Unlock()
+}
+
+func (d *Directory) clear() {
+	d.mutex.Lock()
+	d.size = make(map[string]dirSizeEntry)
+	d.mutex.Unlock()
 }
 
 type HTTPStaticServer struct {
@@ -67,9 +100,17 @@ type HTTPStaticServer struct {
 	// decide whether a resolved request path escaped the served directory.
 	RootReal string
 
-	indexes []IndexFileItem
+	// indexes holds []IndexFileItem. The background indexer replaces the whole
+	// slice every 10 minutes while handlers read it, so access goes through
+	// atomic.Value instead of a plain field (this used to be a data race).
+	indexes atomic.Value
 	m       *mux.Router
 	bufPool sync.Pool // use sync.Pool caching buf to reduce gc ratio
+}
+
+func (s *HTTPStaticServer) getIndexes() []IndexFileItem {
+	indexes, _ := s.indexes.Load().([]IndexFileItem)
+	return indexes
 }
 
 func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
@@ -658,15 +699,37 @@ type AuthInfo struct {
 	Delete bool `json:"delete"`
 }
 
-var reCache = make(map[string]*regexp.Regexp)
+// reCache memoizes compiled .ghs.yml accessTables regexes. It is read and
+// written from every request goroutine, so it needs a lock: an unsynchronized
+// map write is a "concurrent map writes" fatal error that kills the process.
+var (
+	reCacheMu sync.RWMutex
+	reCache   = make(map[string]*regexp.Regexp)
+)
+
+// cachedRegexp compiles expr at most once. A nil result means "wrong format",
+// which is cached too so that a broken config is not recompiled every request.
+func cachedRegexp(expr string) *regexp.Regexp {
+	reCacheMu.RLock()
+	pattern, ok := reCache[expr]
+	reCacheMu.RUnlock()
+	if ok {
+		return pattern
+	}
+
+	pattern, err := regexp.Compile(expr)
+	if err != nil {
+		pattern = nil
+	}
+	reCacheMu.Lock()
+	reCache[expr] = pattern
+	reCacheMu.Unlock()
+	return pattern
+}
 
 func (c *AccessConf) canAccess(fileName string) bool {
 	for _, table := range c.AccessTables {
-		pattern, ok := reCache[table.Regex]
-		if !ok {
-			pattern, _ = regexp.Compile(table.Regex)
-			reCache[table.Regex] = pattern
-		}
+		pattern := cachedRegexp(table.Regex)
 		// skip wrong format regex
 		if pattern == nil {
 			continue
@@ -800,7 +863,7 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-var dirInfoSize = Directory{size: make(map[string]int64), mutex: &sync.RWMutex{}}
+var dirInfoSize = Directory{size: make(map[string]dirSizeEntry), mutex: &sync.RWMutex{}}
 
 func (s *HTTPStaticServer) makeIndex() error {
 	var indexes = make([]IndexFileItem, 0)
@@ -819,35 +882,31 @@ func (s *HTTPStaticServer) makeIndex() error {
 		indexes = append(indexes, IndexFileItem{path, info})
 		return nil
 	})
-	s.indexes = indexes
+	s.indexes.Store(indexes)
+	// Sizes computed from the previous index are stale now.
+	dirInfoSize.clear()
 	return err
 }
 
 func (s *HTTPStaticServer) historyDirSize(dir string) int64 {
-	dirInfoSize.mutex.RLock()
-	size, ok := dirInfoSize.size[dir]
-	dirInfoSize.mutex.RUnlock()
-
-	if ok {
+	if size, ok := dirInfoSize.get(dir); ok {
 		return size
 	}
 
-	for _, fitem := range s.indexes {
+	var size int64
+	for _, fitem := range s.getIndexes() {
 		if filepath.HasPrefix(fitem.Path, dir) {
 			size += fitem.Info.Size()
 		}
 	}
 
-	dirInfoSize.mutex.Lock()
-	dirInfoSize.size[dir] = size
-	dirInfoSize.mutex.Unlock()
-
+	dirInfoSize.set(dir, size)
 	return size
 }
 
 func (s *HTTPStaticServer) findIndex(text string) []IndexFileItem {
 	ret := make([]IndexFileItem, 0)
-	for _, item := range s.indexes {
+	for _, item := range s.getIndexes() {
 		ok := true
 		// search algorithm, space for AND
 		for _, keyword := range strings.Fields(text) {
@@ -955,17 +1014,22 @@ func init() {
 	}
 }
 
+// _tmpls is filled lazily from request goroutines, so it needs a lock too.
 var (
-	_tmpls = make(map[string]*template.Template)
+	_tmplsMu sync.RWMutex
+	_tmpls   = make(map[string]*template.Template)
 )
 
 func renderHTML(w http.ResponseWriter, name string, v interface{}) {
-	if t, ok := _tmpls[name]; ok {
-		t.Execute(w, v)
-		return
+	_tmplsMu.RLock()
+	t, ok := _tmpls[name]
+	_tmplsMu.RUnlock()
+	if !ok {
+		t = template.Must(template.New(name).Funcs(funcMap).Delims("[[", "]]").Parse(assetsContent(name)))
+		_tmplsMu.Lock()
+		_tmpls[name] = t
+		_tmplsMu.Unlock()
 	}
-	t := template.Must(template.New(name).Funcs(funcMap).Delims("[[", "]]").Parse(assetsContent(name)))
-	_tmpls[name] = t
 	t.Execute(w, v)
 }
 
