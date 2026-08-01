@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -492,5 +493,78 @@ func TestSecurityHeadersAndDisposition(t *testing.T) {
 	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/photo.png", nil))
 	if cd := recorder.Header().Get("Content-Disposition"); cd != "" {
 		t.Errorf("images should stay inline, Content-Disposition = %q", cd)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1-9: the access log must not record secrets
+// ---------------------------------------------------------------------------
+
+func TestSanitizeURIRedactsToken(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/pub/file.txt", "/pub/file.txt"},
+		{"/pub/?json=true", "/pub/?json=true"},
+		{"/?token=SECRET", "/?token=REDACTED"},
+		{"/?TOKEN=SECRET", "/?TOKEN=REDACTED"},
+		{"/?json=true&token=SECRET", "/?json=true&token=REDACTED"},
+	} {
+		if got := sanitizeURI(tc.in); got != tc.want {
+			t.Errorf("sanitizeURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(sanitizeURI(tc.in), "SECRET") {
+			t.Errorf("sanitizeURI(%q) leaked the token", tc.in)
+		}
+	}
+}
+
+func TestAccessLogRecordsStatusAndHidesToken(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(old)
+		log.SetFlags(oldFlags)
+	}()
+
+	h := accessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusForbidden)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/secret/file?token=SECRET", nil)
+	req.RemoteAddr = "10.1.2.3:54321"
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	line := buf.String()
+	if strings.Contains(line, "SECRET") {
+		t.Errorf("access log leaked the token: %s", line)
+	}
+	for _, want := range []string{"10.1.2.3", "GET", "403", "/secret/file"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("access log line %q is missing %q", line, want)
+		}
+	}
+}
+
+func TestAccessLogDefaultsToStatus200(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(old)
+		log.SetFlags(oldFlags)
+	}()
+
+	h := accessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("hello")) //nolint:errcheck
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(buf.String(), " 200 ") {
+		t.Errorf("a plain Write should be logged as 200, got %q", buf.String())
 	}
 }

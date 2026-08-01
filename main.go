@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"log"
 	"net"
@@ -21,7 +22,6 @@ import (
 	"text/template"
 	"time"
 
-	accesslog "github.com/codeskyblue/go-accesslog"
 	"github.com/goji/httpauth"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
@@ -67,8 +67,6 @@ const (
 	maxHeaderBytes    = 1 << 20
 )
 
-type httpLogger struct{}
-
 // sensitiveQueryParams are redacted before a request URI reaches the log file.
 var sensitiveQueryParams = map[string]bool{
 	"token": true,
@@ -102,16 +100,76 @@ func sanitizeURI(uri string) string {
 	return u.String()
 }
 
-func (l httpLogger) Log(record accesslog.LogRecord) {
-	// record.Ip comes from r.RemoteAddr; when --xheaders is on,
-	// handlers.ProxyHeaders has already rewritten it to the real client IP
-	// taken from X-Forwarded-For / X-Real-IP.
-	log.Printf("%s - %s %d %s", record.Ip, record.Method, record.Status, sanitizeURI(record.Uri))
+// statusResponseWriter remembers the status code so the access log can print
+// it. net/http gives no other way to observe it after the fact.
+//
+// Unwrap lets http.ResponseController reach the real writer, and ReadFrom is
+// forwarded so that downloads keep using sendfile instead of falling back to a
+// userspace copy loop.
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// remoteIP is the client address as this process sees it. With --xheaders,
+// handlers.ProxyHeaders has already rewritten RemoteAddr to the address taken
+// from X-Forwarded-For / X-Real-IP.
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// accessLog prints one line per request. It replaces
+// github.com/codeskyblue/go-accesslog (last touched in 2017) - that whole
+// dependency existed only for these ~20 lines.
+func accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		status := sw.status
+		if status == 0 { // handler wrote nothing at all
+			status = http.StatusOK
+		}
+		uri := r.RequestURI
+		if uri == "" {
+			uri = r.URL.RequestURI()
+		}
+		// sanitizeURI keeps ?token=... out of the log file.
+		log.Printf("%s - %s %d %s", remoteIP(r), r.Method, status, sanitizeURI(uri))
+	})
 }
 
 var (
-	gcfg   = Configure{}
-	logger = httpLogger{}
+	gcfg = Configure{}
 
 	VERSION   = "unknown"
 	BUILDTIME = "unknown time"
@@ -403,7 +461,7 @@ func main() {
 
 	var hdlr http.Handler = ss
 
-	hdlr = accesslog.NewLoggingHandler(hdlr, logger)
+	hdlr = accessLog(hdlr)
 
 	// CORS is off unless origins were explicitly configured, and it is wrapped
 	// *inside* the auth middleware below so that OPTIONS is authenticated too.
