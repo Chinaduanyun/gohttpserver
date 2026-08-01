@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -492,5 +493,292 @@ func TestSecurityHeadersAndDisposition(t *testing.T) {
 	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/photo.png", nil))
 	if cd := recorder.Header().Get("Content-Disposition"); cd != "" {
 		t.Errorf("images should stay inline, Content-Disposition = %q", cd)
+	}
+}
+
+// Text and source files are readable in the browser again, but only ever as
+// text/plain: a .go file whose *content* is HTML must not be sniffed into
+// text/html, which would turn an upload into stored XSS.
+func TestTextFilesServedInlineAsPlainText(t *testing.T) {
+	root := t.TempDir()
+	const htmlPayload = "<html><script>alert(1)</script></html>"
+	files := map[string]string{
+		"evil.go":      htmlPayload,
+		"data.json":    `{"a":1}`,
+		"Dockerfile":   "FROM scratch\n",
+		"Makefile":     "all:\n\techo hi\n",
+		"LICENSE":      "MIT\n",
+		".gitignore":   "*.o\n",
+		"deploy.sh":    "#!/bin/sh\necho hi\n",
+		"schema.sql":   "select 1;\n",
+		"conf.yaml":    "a: 1\n",
+		"app.py":       htmlPayload,
+		"notes.diff":   "--- a\n+++ b\n",
+		"page.html":    htmlPayload,
+		"drawing.svg":  `<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>`,
+		"feed.xml":     "<rss></rss>",
+		"archive.tar":  "junk",
+		"unknown.zzz":  htmlPayload,
+		"photo.png":    "not really a png",
+		"readme.txt":   "hello",
+		"CHANGELOG.md": "# hi",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	const plain = "text/plain; charset=utf-8"
+	for _, tc := range []struct {
+		name           string
+		wantAttachment bool
+		wantType       string // "" means "do not check"
+	}{
+		// text/code: inline, pinned to text/plain
+		{"evil.go", false, plain},
+		{"app.py", false, plain},
+		{"data.json", false, plain},
+		{"Dockerfile", false, plain},
+		{"Makefile", false, plain},
+		{"LICENSE", false, plain},
+		{".gitignore", false, plain},
+		{"deploy.sh", false, plain},
+		{"schema.sql", false, plain},
+		{"conf.yaml", false, plain},
+		{"notes.diff", false, plain},
+		// active content and unknown types: still forced to download
+		{"page.html", true, ""},
+		{"drawing.svg", true, ""},
+		{"feed.xml", true, ""},
+		{"archive.tar", true, ""},
+		{"unknown.zzz", true, ""},
+		// pre-existing inline list keeps its own types
+		{"photo.png", false, "image/png"},
+		{"readme.txt", false, plain},
+		{"CHANGELOG.md", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/"+tc.name, nil))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("GET /%s = %d, want 200", tc.name, recorder.Code)
+			}
+			cd := recorder.Header().Get("Content-Disposition")
+			gotAttachment := strings.HasPrefix(cd, "attachment")
+			if gotAttachment != tc.wantAttachment {
+				t.Errorf("Content-Disposition = %q, want attachment = %v", cd, tc.wantAttachment)
+			}
+			ct := recorder.Header().Get("Content-Type")
+			// Anything rendered in place must never be typed as HTML. (An
+			// attachment may still be sniffed into text/html by ServeFile - the
+			// download disposition is what stops it from executing there.)
+			if !tc.wantAttachment && strings.Contains(strings.ToLower(ct), "html") {
+				t.Errorf("Content-Type = %q, an inline file must never be typed as HTML", ct)
+			}
+			if tc.wantType != "" && ct != tc.wantType {
+				t.Errorf("Content-Type = %q, want %q", ct, tc.wantType)
+			}
+			if !tc.wantAttachment && recorder.Body.String() != files[tc.name] {
+				t.Errorf("body = %q, want %q", recorder.Body.String(), files[tc.name])
+			}
+		})
+	}
+}
+
+// ?download=true overrides the inline decision for every type.
+func TestDownloadParamForcesAttachment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	recorder := httptest.NewRecorder()
+	s.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/main.go?download=true", nil))
+	if cd := recorder.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Errorf("?download=true must force a download, Content-Disposition = %q", cd)
+	}
+}
+
+func TestDispositionFor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want disposition
+	}{
+		{"a.PNG", dispositionInline},
+		{"a.Go", dispositionText},
+		{"sub/dir/DOCKERFILE", dispositionText},
+		{"Dockerfile.dev", dispositionAttachment}, // ".dev" is not a text ext
+		{"noextension", dispositionAttachment},
+		{"a.html", dispositionAttachment},
+		{"a.xhtml", dispositionAttachment},
+		{"a.xsl", dispositionAttachment},
+		{"", dispositionAttachment},
+	} {
+		if got := dispositionFor(tc.name); got != tc.want {
+			t.Errorf("dispositionFor(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P1-9: the access log must not record secrets
+// ---------------------------------------------------------------------------
+
+func TestSanitizeURIRedactsToken(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/pub/file.txt", "/pub/file.txt"},
+		{"/pub/?json=true", "/pub/?json=true"},
+		{"/?token=SECRET", "/?token=REDACTED"},
+		{"/?TOKEN=SECRET", "/?TOKEN=REDACTED"},
+		{"/?json=true&token=SECRET", "/?json=true&token=REDACTED"},
+	} {
+		if got := sanitizeURI(tc.in); got != tc.want {
+			t.Errorf("sanitizeURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(sanitizeURI(tc.in), "SECRET") {
+			t.Errorf("sanitizeURI(%q) leaked the token", tc.in)
+		}
+	}
+}
+
+func TestAccessLogRecordsStatusAndHidesToken(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(old)
+		log.SetFlags(oldFlags)
+	}()
+
+	h := accessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusForbidden)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/secret/file?token=SECRET", nil)
+	req.RemoteAddr = "10.1.2.3:54321"
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	line := buf.String()
+	if strings.Contains(line, "SECRET") {
+		t.Errorf("access log leaked the token: %s", line)
+	}
+	for _, want := range []string{"10.1.2.3", "GET", "403", "/secret/file"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("access log line %q is missing %q", line, want)
+		}
+	}
+}
+
+func TestAccessLogDefaultsToStatus200(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(old)
+		log.SetFlags(oldFlags)
+	}()
+
+	h := accessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("hello")) //nolint:errcheck
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(buf.String(), " 200 ") {
+		t.Errorf("a plain Write should be logged as 200, got %q", buf.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// unzip: file permissions
+// ---------------------------------------------------------------------------
+
+// effectiveUmask figures out what the process umask strips, so the assertions
+// below do not depend on the environment they run in.
+func effectiveUmask(t *testing.T) os.FileMode {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "probe")
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY, 0777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	info, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return 0777 &^ info.Mode().Perm()
+}
+
+func TestUnzipFilePermissions(t *testing.T) {
+	umask := effectiveUmask(t)
+
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "modes.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	add := func(name string, setMode bool, mode os.FileMode) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Store}
+		if setMode {
+			hdr.SetMode(mode)
+		} else {
+			// A unix created entry that records no permission bits at all,
+			// which is what some writers produce.
+			hdr.CreatorVersion = 3 << 8
+			hdr.ExternalAttrs = 0
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("plain.txt", true, 0644)
+	add("script.sh", true, 0777)
+	add("group-writable.txt", true, 0666)
+	add("readonly.txt", true, 0444)
+	add("nomode.txt", false, 0)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	dest := filepath.Join(dir, "out")
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unzipFile(zipPath, dest); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]os.FileMode{
+		"plain.txt": 0644,
+		// setuid/setgid/sticky and group/other write are always dropped
+		"script.sh":          0755,
+		"group-writable.txt": 0644,
+		"readonly.txt":       0444,
+		// no mode recorded at all -> a sane default, NOT owner-only 0600
+		"nomode.txt": 0644,
+	} {
+		info, err := os.Stat(filepath.Join(dest, name))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := info.Mode().Perm(); got != want&^umask {
+			t.Errorf("%s mode = %04o, want %04o", name, got, want&^umask)
+		}
 	}
 }

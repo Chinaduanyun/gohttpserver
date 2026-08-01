@@ -4,4 +4,6 @@ title: "hello world"
 theme: green
 debug: true
 xheaders: true
-# cors: "https://app.example.com"   # empty/absent disables CORS entirely
+# cors: "https://app.example.com"   # 留空/不写 = 完全关闭 CORS
+# max-upload-size: "1GB"            # 0 = 不限
+# readonly: true                    # 一键降权：强制关掉上传和删除

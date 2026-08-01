@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	dkignore "github.com/codeskyblue/dockerignore"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -27,7 +25,7 @@ func sanitizedName(filename string) string {
 		runtime.GOOS == "windows" {
 		filename = filename[2:]
 	}
-	filename = strings.TrimLeft(strings.Replace(filename, `\`, "/", -1), `/`)
+	filename = strings.TrimLeft(strings.ReplaceAll(filename, `\`, "/"), `/`)
 	filename = filepath.ToSlash(filename)
 	filename = filepath.Clean(filename)
 	return filename
@@ -45,14 +43,14 @@ func statFile(filename string) (info os.FileInfo, reader io.ReadCloser, err erro
 		if err != nil {
 			return
 		}
-		reader = ioutil.NopCloser(bytes.NewBuffer([]byte(target)))
+		reader = io.NopCloser(bytes.NewBuffer([]byte(target)))
 	} else if !info.IsDir() {
 		reader, err = os.Open(filename)
 		if err != nil {
 			return
 		}
 	} else {
-		reader = ioutil.NopCloser(bytes.NewBuffer(nil))
+		reader = io.NopCloser(bytes.NewBuffer(nil))
 	}
 	return
 }
@@ -93,7 +91,7 @@ func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string)
 	zw := &Zip{Writer: zip.NewWriter(w)}
 	defer zw.Close()
 
-	filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -109,41 +107,10 @@ func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string)
 		}
 		return zw.Add(zipPath, path)
 	})
-}
-
-func ExtractFromZip(zipFile, path string, w io.Writer) (err error) {
-	cf, err := zip.OpenReader(zipFile)
 	if err != nil {
-		return
+		// The response body is already half written, so this can only be logged.
+		log.Printf("WARN: archive %s: %v", strconv.Quote(rootDir), err)
 	}
-	defer cf.Close()
-
-	rd := ioutil.NopCloser(bytes.NewBufferString(path))
-	patterns, err := dkignore.ReadIgnore(rd)
-	if err != nil {
-		return
-	}
-
-	for _, file := range cf.File {
-		matched, _ := dkignore.Matches(file.Name, patterns)
-		if !matched {
-			continue
-		}
-		if file.FileInfo().IsDir() || file.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		rc, er := file.Open()
-		if er != nil {
-			err = er
-			return
-		}
-		// Bound the amount streamed out so a zip bomb cannot be used to make the
-		// server generate an unbounded response.
-		_, err = io.Copy(w, io.LimitReader(rc, maxUnzipTotalSize))
-		rc.Close()
-		return
-	}
-	return fmt.Errorf("File %s not found", strconv.Quote(path))
 }
 
 const (
@@ -249,8 +216,20 @@ func writeZipEntry(f *zip.File, fpath string, budget int64) (int64, error) {
 	defer rc.Close()
 
 	// Keep the archive mode but drop setuid/setgid/sticky and group/other write
-	// bits; make sure the owner can still read and write the result.
-	mode := (f.Mode().Perm() & 0755) | 0600
+	// bits. Not every zip records a unix mode (DOS/Windows produced archives
+	// carry perm 0), and masking that would produce an unreadable 0000, so fall
+	// back to a plain 0644 instead.
+	//
+	// Archives that *do* record a mode keep it, deliberately - python's
+	// ZipFile.writestr() for instance stamps every entry 0600, and those files
+	// are meant to stay owner-only. The unzipping process is their owner, so its
+	// own read/write access is unaffected either way. See "已知限制" in README.
+	mode := f.Mode().Perm()
+	if mode == 0 {
+		mode = 0644
+	} else {
+		mode &= 0755
+	}
 	outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return 0, err

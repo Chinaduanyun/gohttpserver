@@ -1,0 +1,7 @@
+.git
+.github
+dist/
+Dockerfile
+.dockerignore
+*.md
+!README.md
