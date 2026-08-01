@@ -36,7 +36,7 @@ Tested with go-1.16
 1. [x] Apple ipa auto generate .plist file, qrcode can be recognized by iphone (Require https)
 1. [x] Plist proxy
 1. [ ] Download count statistics
-1. [x] CORS enabled
+1. [x] CORS (opt-in, see [Security options](#security-options))
 1. [ ] Offline download
 1. [ ] Code file preview
 1. [ ] Edit file support
@@ -204,7 +204,8 @@ accessTables:
 ```
 
 ### ipa plist proxy
-This is used for server on which https is enabled. default use <https://plistproxy.herokuapp.com/plist>
+This is used for a server on which https is **not** enabled. It is **disabled by
+default**: enabling it POSTs your server URL and file paths to a third party.
 
 ```bash
 $ gohttpserver --plistproxy=https://someproxyhost.com/

@@ -188,6 +188,16 @@ func (s *HTTPStaticServer) safeRealPath(w http.ResponseWriter, r *http.Request) 
 	return realPath, true
 }
 
+// relativeToRoot turns an on-disk path into a path relative to the served root,
+// so that responses never disclose the server's directory layout.
+func (s *HTTPStaticServer) relativeToRoot(path string) string {
+	rel, err := filepath.Rel(s.Root, path)
+	if err != nil {
+		return filepath.Base(path)
+	}
+	return filepath.ToSlash(rel)
+}
+
 // Return real path with Seperator(/)
 func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 	path := mux.Vars(r)["path"]
@@ -207,6 +217,12 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
 	realPath, ok := s.safeRealPath(w, r)
 	if !ok {
+		return
+	}
+	// Guard .ghs.yml here, before dispatching: the old check only covered the
+	// raw download branch, so `?op=info` could still probe its existence/size.
+	if filepath.Base(realPath) == YAMLCONF && !s.readAccessConf(realPath).Delete {
+		http.Error(w, "Security warning, not allowed to read", http.StatusForbidden)
 		return
 	}
 	if r.FormValue("json") == "true" {
@@ -231,13 +247,6 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		renderHTML(w, "assets/index.html", s)
 	} else {
-		if filepath.Base(path) == YAMLCONF {
-			auth := s.readAccessConf(realPath)
-			if !auth.Delete {
-				http.Error(w, "Security warning, not allowed to read", http.StatusForbidden)
-				return
-			}
-		}
 		if r.FormValue("download") == "true" {
 			w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filepath.Base(path)))
 		}
@@ -312,7 +321,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	file, header, err := req.FormFile("file")
 
 	if _, err := os.Stat(dirpath); os.IsNotExist(err) {
-		if err := os.MkdirAll(dirpath, os.ModePerm); err != nil {
+		if err := os.MkdirAll(dirpath, 0755); err != nil {
 			log.Println("Create directory:", err)
 			http.Error(w, "Directory create "+err.Error(), http.StatusInternalServerError)
 			return
@@ -323,7 +332,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		w.Header().Set("Content-Type", "application/json;charset=utf-8")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"success":     true,
-			"destination": dirpath,
+			"destination": s.relativeToRoot(dirpath),
 		})
 		return
 	}
@@ -360,7 +369,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	// 	log.Printf("Move %s -> %s", tmpUploadPath, dstPath)
 	// 	copyErr = os.Rename(tmpUploadPath, dstPath)
 	// } else {
-	dst, err := os.Create(dstPath)
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		log.Println("Create file:", err)
 		http.Error(w, "File create "+err.Error(), http.StatusInternalServerError)
@@ -398,7 +407,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":     true,
-		"destination": dstPath,
+		"destination": s.relativeToRoot(dstPath),
 	})
 }
 
@@ -563,7 +572,7 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 	// Maybe need a proxy, a little slowly now.
 	pp := s.PlistProxy
 	if pp == "" {
-		pp = defaultPlistProxy
+		return "", errors.New("plist proxy is not configured")
 	}
 	resp, err := http.Get(httpPlistLink)
 	if err != nil {
@@ -752,6 +761,9 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	// turn file list -> json
 	lrs := make([]HTTPFileInfo, 0)
 	for path, info := range fileInfoMap {
+		if info.Name() == YAMLCONF { // never advertise the access config
+			continue
+		}
 		if !auth.canAccess(info.Name()) {
 			continue
 		}

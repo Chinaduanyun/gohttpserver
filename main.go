@@ -108,9 +108,8 @@ func (l httpLogger) Log(record accesslog.LogRecord) {
 }
 
 var (
-	defaultPlistProxy = "https://plistproxy.herokuapp.com/plist"
-	gcfg              = Configure{}
-	logger            = httpLogger{}
+	gcfg   = Configure{}
+	logger = httpLogger{}
 
 	VERSION   = "unknown"
 	BUILDTIME = "unknown time"
@@ -144,8 +143,12 @@ func parseFlags() error {
 	gcfg.Port = 8000
 	gcfg.Addr = ""
 	gcfg.Theme = "black"
-	gcfg.PlistProxy = defaultPlistProxy
-	gcfg.GoogleTrackerID = "UA-81205425-2"
+	// Both of these default to empty on purpose. Upstream used to default to the
+	// original author's Google Analytics account and to a long dead heroku
+	// plistproxy instance, i.e. a private file server would report its traffic
+	// and leak its URLs/file paths to third parties out of the box.
+	gcfg.PlistProxy = ""
+	gcfg.GoogleTrackerID = ""
 	gcfg.Title = "Go HTTP File Server"
 	gcfg.DeepPathMaxDepth = 5
 	gcfg.NoIndex = false
@@ -167,9 +170,9 @@ func parseFlags() error {
 	kingpin.Flag("delete", "enable delete support").BoolVar(&gcfg.Delete)
 	kingpin.Flag("xheaders", "used when behide nginx").BoolVar(&gcfg.XHeaders)
 	kingpin.Flag("debug", "enable debug mode").BoolVar(&gcfg.Debug)
-	kingpin.Flag("plistproxy", "plist proxy when server is not https").Short('p').StringVar(&gcfg.PlistProxy)
+	kingpin.Flag("plistproxy", "plist proxy when server is not https, empty (default) disables it").Short('p').StringVar(&gcfg.PlistProxy)
 	kingpin.Flag("title", "server title").StringVar(&gcfg.Title)
-	kingpin.Flag("google-tracker-id", "set to empty to disable it").StringVar(&gcfg.GoogleTrackerID)
+	kingpin.Flag("google-tracker-id", "Google Analytics tracker id, empty (default) disables it").StringVar(&gcfg.GoogleTrackerID)
 	kingpin.Flag("deep-path-max-depth", "set to -1 to not combine dirs").IntVar(&gcfg.DeepPathMaxDepth)
 	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
 	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
