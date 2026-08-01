@@ -1,376 +1,517 @@
-# gohttpserver (not maintained)
+# gohttpserver
 
-Alternatives
+一个单二进制的 HTTP 文件服务器：目录浏览、上传、下载、打包 zip、全文件名搜索、
+Android/iOS 安装包解析与二维码安装。
 
-- <https://github.com/sigoden/dufs> Writtern in Rust
-- <https://github.com/9001/copyparty> Writtern in Python
-- <https://github.com/codeskyblue/servefs> (A new port file server project)
+> Personal fork of [codeskyblue/gohttpserver](https://github.com/codeskyblue/gohttpserver)
+> (upstream is no longer maintained). This README is in Chinese; the original
+> English one lives upstream. The fork is hardened for personal use: OpenID /
+> oauth2-proxy login removed, several security fixes, dependencies and toolchain
+> modernized. See [与上游的区别](#与上游的区别).
 
-# doc
-- Goal: Make the best HTTP File Server.
-- Features: Human-friendly UI, file uploading support, direct QR-code generation for Apple & Android install package.
-
-- 目标: 做最好的HTTP文件服务器
-- 功能: 人性化的UI体验，文件的上传支持，安卓和苹果安装包的二维码直接生成。
-
-**Binaries** can be downloaded from [this repo releases](https://github.com/codeskyblue/gohttpserver/releases/)
-
-## Requirements
-Tested with go-1.16
-
-## Screenshots
 ![screen](testdata/filetypes/gohttpserver.gif)
 
-## Features
-1. [x] Support QRCode code generate
-1. [x] Breadcrumb path quick change
-1. [x] All assets package to Standalone binary
-1. [x] Different file type different icon
-1. [x] Support show or hide hidden files
-1. [x] Upload support (auth by token)
-1. [x] README.md preview
-1. [x] HTTP Basic Auth
-1. [x] Partial reload pages when directory change
-1. [x] When only one dir under dir, path will combine two together
-1. [x] Directory zip download
-1. [x] Apple ipa auto generate .plist file, qrcode can be recognized by iphone (Require https)
-1. [x] Plist proxy
-1. [ ] Download count statistics
-1. [x] CORS (opt-in, see [Security options](#security-options))
-1. [ ] Offline download
-1. [ ] Code file preview
-1. [ ] Edit file support
-1. [x] Global file search
-1. [x] Hidden work `download` and `qrcode` in small screen
-1. [x] Theme select support
-1. [x] OK to working behide Nginx
-1. [x] \.ghs.yml support (like \.htaccess)
-1. [ ] Calculate md5sum and sha
-1. [ ] Folder upload
-1. [ ] Support sort by size or modified time
-1. [x] Add version info into index page
-1. [ ] Add api `/-/info/some.(apk|ipa)` to get detail info
-1. [x] Add api `/-/apk/info/some.apk` to get android package info
-1. [x] Auto tag version
-1. [x] Custom title support
-1. [x] Support setting from conf file
-1. [x] Quick copy download link
-1. [x] Show folder size
-1. [x] Create folder
-1. [x] Skip delete confirm when alt pressed
-1. [x] Support unzip zip file when upload(with form: unzip=true)
+---
 
-## Installation
+## 目录
+
+- [特性](#特性)
+- [与上游的区别](#与上游的区别)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [命令行选项](#命令行选项)
+- [配置文件](#配置文件)
+- [目录级权限：.ghs.yml](#目录级权限ghsyml)
+- [用 curl 上传](#用-curl-上传)
+- [搜索语法](#搜索语法)
+- [部署建议](#部署建议)
+- [安全说明](#安全说明)
+- [Docker](#docker)
+- [开发](#开发)
+- [已知限制](#已知限制)
+- [LICENSE](#license)
+
+---
+
+## 特性
+
+- 单个静态二进制，前端资源用 `go:embed` 打包在里面，不依赖外部文件
+- 目录浏览 / 面包屑 / 主题（black、green、cyan）
+- 上传（可选 token 授权）、新建目录、删除
+- 上传 zip 时可自动解压（`unzip=true`）
+- 目录打包成 zip 下载
+- README.md 预览、文件类型图标
+- 全局文件名搜索（后台每 10 分钟建一次索引）
+- 下载链接二维码
+- Android `.apk` 解析包名/版本；Apple `.ipa` 自动生成 plist，iPhone 扫码直装（需 https）
+- 内置视频播放页
+- HTTP Basic Auth
+- `.ghs.yml` 做目录级权限（类似 `.htaccess`）
+- 支持挂在反向代理的子路径下（`--prefix`）
+
+## 与上游的区别
+
+这是个人自用 fork，主线是**减法**：
+
+**删掉的**
+
+- OpenID 登录、oauth2-proxy 集成：上游那套路由注册在从未被挂载的
+  `http.DefaultServeMux` 上，`/-/login`、`/-/user` 一直是 404，也就是说
+  「开了鉴权」其实是个假象；另外它的 session 密钥硬编码在开源代码里，
+  任何人都能离线伪造身份绕过 `.ghs.yml` 的 per-user 授权。整套删除，
+  认证只保留 Basic Auth
+- Google Analytics 默认上报（原来默认打到上游作者的统计账号）
+- 默认的第三方 plistproxy（heroku 免费层早已停服）
+- 一批死代码：`res.go`、从未注册路由的 `hUnzip` / `hFileOrDirectory`、
+  heroku 的 `Procfile` 等
+
+**修掉的安全问题**
+
+- Zip Slip：上传含 `../../x` 的 zip 可以写文件到 root 之外（≈ 拿 shell）
+- `.ghs.yml` 里的上传 token 被原样序列化进匿名可见的目录列表 JSON
+- 硬编码 session 密钥可伪造任意用户身份
+- 没有任何超时、上传没有体积上限
+- CORS 默认全开，且 `OPTIONS` 在鉴权之前就返回
+- 符号链接可以逃逸出 root（可读 `/etc` 等）
+- `DELETE /` 能清空整个 root
+- token 走 URL query，会进 access log / 浏览器历史 / Referer
+- 上传响应回显服务器绝对路径
+- 新建目录权限 0777
+- 三处并发竞态（其中两处会让进程直接 panic 退出）
+
+**新增的**
+
+- `--max-upload-size`、`--cors`（默认关）、`--follow-symlinks`（默认关）、
+  `--readonly`
+- 安全响应头：CSP、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、
+  `X-Frame-Options`；非白名单类型强制 `Content-Disposition: attachment`
+
+**工程侧**
+
+- Go 1.26；依赖全部升到当前稳定版；去掉 kingpin / go-accesslog /
+  dockerignore / go-yaml 镜像 fork 等无维护依赖
+- CI 跑 build / vet / `test -race` / govulncheck / golangci-lint
+- 三个 Dockerfile 合并成一个多阶段文件，非 root 运行，支持 buildx 多架构
+
+## 安装
+
+从 [Releases](https://github.com/Chinaduanyun/gohttpserver/releases) 下载二进制，或者：
+
 ```bash
-$ go install github.com/codeskyblue/gohttpserver@latest
+go install github.com/codeskyblue/gohttpserver@latest
 ```
 
-Or download binaries from [github releases](https://github.com/codeskyblue/gohttpserver/releases)
+或者用 Docker，见 [Docker](#docker) 一节。
 
-If you are using Mac, simply run command
+## 快速开始
 
 ```bash
-$ brew install codeskyblue/tap/gohttpserver
+# 只读分享当前目录，监听 8000
+gohttpserver -r ./ --port 8000
+
+# 允许上传
+gohttpserver -r ./pub --upload
+
+# 只监听本机，交给反向代理暴露（推荐）
+gohttpserver -r /srv/pub --addr 127.0.0.1:8200 --xheaders
+
+# 带 Basic Auth
+gohttpserver -r /srv/pub --auth-type http --auth-http alice:secret
 ```
 
-## Usage
-Listen on port 8000 of all interfaces, and enable file uploading.
+`gohttpserver --help` 看全部选项，`gohttpserver --version` 看版本。
 
-```
-$ gohttpserver -r ./ --port 8000 --upload
-```
+## 命令行选项
 
-Use command `gohttpserver --help` to see more usage.
+长短选项都支持 `-flag` 和 `--flag` 两种写法。
 
-## Docker Usage
-share current directory
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--conf <path>` | 空 | yaml 配置文件路径 |
+| `-r`, `--root <dir>` | `./` | 要分享的根目录 |
+| `--prefix <path>` | 空 | URL 前缀，挂在反代子路径时用，例如 `/foo` |
+| `--port <n>` | `8000` | 监听端口 |
+| `-a`, `--addr <addr>` | 空 | 监听地址，例如 `127.0.0.1:8000`；给了它就忽略 `--port` |
+| `--cert <file>` / `--key <file>` | 空 | 两个都给就用 HTTPS 直接监听 |
+| `--auth-type <type>` | 空 | 只支持 `http`（Basic Auth）；空=不鉴权 |
+| `--auth-http <user:pass>` | — | Basic Auth 账号，可重复多次 |
+| `--theme <name>` | `black` | `black` / `green` / `cyan` |
+| `--title <str>` | `Go HTTP File Server` | 页面标题 |
+| `--upload` | 关 | 允许上传和新建目录 |
+| `--delete` | 关 | 允许删除 |
+| `--readonly` | 关 | 强制关掉上传和删除，**优先级高于一切**（含 `.ghs.yml`） |
+| `--max-upload-size <size>` | `1GB` | 单次上传上限，支持 `500MB`/`1.5GiB`；`0` = 不限。超了返回 413 |
+| `--cors <origins>` | 空（关） | 逗号分隔的允许来源白名单，不支持 `*` |
+| `--follow-symlinks` | 关 | 跟随指向 root 之外的符号链接（**不安全**） |
+| `--xheaders` | 关 | 信任 `X-Forwarded-*`，**只在反向代理后面开** |
+| `--no-index` | 关 | 关掉后台搜索索引（大目录省 IO，代价是搜索失效） |
+| `--deep-path-max-depth <n>` | `5` | 单链子目录折叠显示的最大层数，`-1` = 不折叠 |
+| `-p`, `--plistproxy <url>` | 空（关） | ipa 安装用的 plist 代理，见下方警告 |
+| `--google-tracker-id <id>` | 空（关） | Google Analytics ID，**建议保持为空** |
+| `--debug` | 关 | 启动时打印解析后的完整配置 |
+| `--version` | — | 打印版本信息后退出 |
+
+关于 HTTP 超时：服务端设了 `ReadHeaderTimeout` 10s（防 Slowloris）、
+`IdleTimeout` 120s、`MaxHeaderBytes` 1MiB。**故意不设** `ReadTimeout` /
+`WriteTimeout`——那两个会把大文件的上传/下载拦腰截断。
+
+## 配置文件
 
 ```bash
-$ docker run -it --rm -p 8000:8000 -v $PWD:/app/public --name gohttpserver codeskyblue/gohttpserver
+gohttpserver --conf config.yml
 ```
 
-Share current directory with http basic auth
+优先级：**命令行 > 配置文件 > 内置默认值**。参考 [testdata/config.yml](testdata/config.yml)。
 
-```bash
-$ docker run -it --rm -p 8000:8000 -v $PWD:/app/public --name gohttpserver \
-  codeskyblue/gohttpserver \
-  --auth-type http --auth-http username1:password1 --auth-http username2:password2
+```yaml
+---
+addr: ":8200"
+root: "/srv/pub"
+prefix: ""
+title: "我的文件站"
+theme: green
+xheaders: true
+upload: false
+delete: false
+readonly: false
+max-upload-size: "1GB"
+cors: ""                 # 留空 = 完全关闭 CORS
+follow-symlinks: false
+no-index: false
+deep-path-max-depth: 5
+plistproxy: ""
+google-tracker-id: ""
+debug: false
+cert: ""
+key: ""
+auth:
+  type: http
+  http:
+    - "alice:secret"
+    - "bob:hunter2"
 ```
 
-To build image yourself, please change the PWD to the root of this repo.
+## 目录级权限：.ghs.yml
 
-```bash
-$ cd gohttpserver/
-$ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
-```
-
-## Authentication options
-- Enable basic http authentication
-
-  ```sh
-  $ gohttpserver --auth-type http --auth-http username1:password1 --auth-http username2:password2
-  ```
-
-  > Basic auth is the only supported authentication method. The former
-  > `openid` / `oauth2-proxy` modes were removed: their routes were registered
-  > on `http.DefaultServeMux` which the server never mounted, so they always
-  > returned 404 while making the server look authenticated. Put the server
-  > behind a reverse proxy (nginx/caddy/oauth2-proxy) if you need SSO.
-
-- Enable upload
-
-  ```sh
-  $ gohttpserver --upload
-  ```
-
-- Enable delete and Create folder
-
-  ```sh
-  $ gohttpserver --delete
-  ```
-
-## Security options
-
-- Limit the size of a single upload request (default `1GB`, `0` disables the
-  limit). Accepts human readable sizes such as `500MB`, `1.5GB`; `KB/MB/GB/TB`
-  are 1024 based. Oversized requests get a `413`.
-
-  ```sh
-  $ gohttpserver --upload --max-upload-size 200MB
-  ```
-
-- `--readonly` is a one-switch downgrade for temporary sharing: upload and
-  delete are forced off and **cannot** be re-enabled by a `.ghs.yml` token rule.
-  It takes priority over every other setting.
-
-  ```sh
-  $ gohttpserver --readonly
-  ```
-
-- CORS is **disabled by default**. Pass a comma separated allow-list to turn it
-  on; `*` wildcards are not supported on purpose. When enabled, preflight
-  `OPTIONS` requests go through HTTP basic auth like every other request.
-
-  ```sh
-  $ gohttpserver --cors https://app.example.com,https://other.example.com
-  ```
-
-- When the server runs behind a TLS-terminating reverse proxy, pass
-  `--xheaders`. Only then are `X-Forwarded-Proto` / `X-Forwarded-For` trusted;
-  without a proxy in front they are plain client input. The ipa install link
-  and the video player need this to generate `https://` URLs, because the
-  process itself only ever sees a plain http connection from the proxy.
-
-  ```sh
-  $ gohttpserver --xheaders
-  ```
-
-- Symlinks pointing outside the root directory are **rejected by default**
-  (`403`) and hidden from directory listings. The root directory itself may be
-  a symlink. Pass `--follow-symlinks` to get the old (unsafe) behaviour back.
-
-  ```sh
-  $ gohttpserver --follow-symlinks
-  ```
-
-The HTTP server sets `ReadHeaderTimeout` (10s, against Slowloris),
-`IdleTimeout` (120s) and `MaxHeaderBytes` (1MiB). It deliberately does **not**
-set `ReadTimeout`/`WriteTimeout`, because those would abort long running
-uploads and downloads of large files.
-
-## Advanced usage
-Add access rule by creating a `.ghs.yml` file under a sub-directory. An example:
+在任意子目录放一个 `.ghs.yml`，对该目录及其子目录生效；子目录可以只覆盖自己
+写了的字段，没写的从父目录继承。
 
 ```yaml
 ---
 upload: false
 delete: false
 users:
-- token: 4567gf8asydhf293r23r
-  delete: true
-  upload: true
-```
-
-In this case, a request carrying that token can delete/upload files under the
-directory where the `.ghs.yml` file exists, even though `upload`/`delete` are
-globally false. The `users` section is pure token authorization; the removed
-`email` field only ever worked together with the (now deleted) OpenID login.
-
-see [upload with curl](#upload-with-curl)
-
-For example, in the following directory hierarchy, users can delete/uploade files in directory `foo`, but he/she cannot do this in directory `bar`.
-
-```
-root -
-  |-- foo
-  |    |-- .ghs.yml
-  |    `-- world.txt 
-  `-- bar
-       `-- hello.txt
-```
-
-User can specify config file name with `--conf`, see [example config.yml](testdata/config.yml).
-
-To specify which files is hidden and which file is visible, add the following lines to `.ghs.yml`
-
-```yaml
+  - token: 4567gf8asydhf293r23r
+    upload: true
+    delete: true
 accessTables:
-- regex: block.file
-  allow: false
-- regex: visual.file
-  allow: true
+  - regex: block\.file
+    allow: false
+  - regex: visual\.file
+    allow: true
 ```
 
-### ipa plist proxy
-This is used for a server on which https is **not** enabled. It is **disabled by
-default**: enabling it POSTs your server URL and file paths to a third party.
+- `upload` / `delete`：该目录的默认权限
+- `users`：**纯 token 授权**。带上匹配的 token 就用这条规则里的
+  upload/delete，覆盖上面的默认值。
+  （上游那个 `email` 字段只和已被删除的 OpenID 登录配合工作，现在写了也没用，
+  会被安全忽略）
+- `accessTables`：按正则决定文件是否出现在目录列表里，自上而下第一条命中为准
+
+例如下面的结构里，带 token 的人能在 `foo` 里传/删，在 `bar` 里不能：
+
+```
+root
+├── foo
+│   ├── .ghs.yml
+│   └── world.txt
+└── bar
+    └── hello.txt
+```
+
+安全相关的两点：
+
+- `.ghs.yml` 本身不会出现在目录列表里，也不能被下载或用 `?op=info` 探测
+- token 不会出现在给浏览器的任何响应里；目录列表的 `auth` 字段只回
+  `{"upload": bool, "delete": bool}` 两个布尔
+
+`--readonly` 优先级高于 `.ghs.yml`：开了它以后，即使 token 规则写着
+`upload: true` 也一样传不上去。
+
+## 用 curl 上传
 
 ```bash
-$ gohttpserver --plistproxy=https://someproxyhost.com/
+# 传到 somedir
+curl -F file=@foo.txt localhost:8000/somedir
+# {"success":true,"destination":"somedir/foo.txt"}
+
+# 带 token —— 推荐放在请求头里，这样不会进 access log / 浏览器历史 / Referer
+curl -F file=@foo.txt -H "X-Upload-Token: 4567gf8asydhf293r23r" localhost:8000/somedir
+
+# 放在表单 body 里也行
+curl -F file=@foo.txt -F token=4567gf8asydhf293r23r localhost:8000/somedir
+
+# ⚠️ ?token=... 查询参数已被**明确拒绝**（会 403）
+
+# 改名上传
+curl -F file=@foo.txt -F filename=hi.txt localhost:8000/somedir
+
+# 上传 zip 并自动解压（解压完 zip 本身会被删掉）
+curl -F file=@pkg.zip -F unzip=true localhost:8000/somedir
+
+# 新建目录
+curl -X POST localhost:8000/somedir/newdir
+
+# 删除
+curl -X DELETE localhost:8000/somedir/foo.txt
 ```
 
-Test if proxy works:
+文件名里不允许出现 `\ / : * < > |`，也不允许是 `.` 或 `..`。
 
-```sh
-$ http POST https://someproxyhost.com/plist < app.plist
-{
-	"key": "18f99211"
-}
-$ http GET https://someproxyhost.com/plist/18f99211
-# show the app.plist content
+解压时的保护：拒绝逃出目标目录的条目（Zip Slip）、拒绝符号链接条目、
+条目数上限 10000、解压总大小上限 4GiB。
+
+## 搜索语法
+
+空格分隔多个关键词，`-` 前缀表示排除：
+
+- `hello world` — 同时包含 `hello` 和 `world`
+- `hello -world` — 包含 `hello` 但不包含 `world`
+
+搜索基于后台索引，索引每 10 分钟全量重建一次，所以刚传上去的文件可能要等
+一会儿才搜得到。`--no-index` 会彻底关掉这个功能。
+
+## 部署建议
+
+**推荐形态：进程只监听内网 / 回环地址，由 nginx 或 caddy 做 TLS 终止和公网暴露。**
+不建议把这个进程直接怼到公网上。
+
+```bash
+gohttpserver --root /srv/pub --addr 127.0.0.1:8200 --xheaders
 ```
 
-If your ghs running behide nginx server and have https configed. plistproxy will be disabled automaticly.
+`--xheaders` 是必须的：TLS 在反代那边终止，进程自己看到的永远是明文 http，
+不透传协议的话 ipa 安装链接和视频播放地址会生成成 `http://`。
 
-### Upload with CURL
-For example, upload a file named `foo.txt` to directory `somedir`
+### nginx
 
-```sh
-$ curl -F file=@foo.txt localhost:8000/somedir
-{"destination":"somedir/foo.txt","success":true}
-# upload with token (preferred: pass it in the X-Upload-Token header, so it
-# never ends up in the access log, browser history or Referer headers)
-$ curl -F file=@foo.txt -H "X-Upload-Token: 12312jlkjafs" localhost:8000/somedir
-{"destination":"somedir/foo.txt","success":true}
-# a form *body* field still works; a ?token=... query parameter does NOT
-$ curl -F file=@foo.txt -F token=12312jlkjafs localhost:8000/somedir
-{"destination":"somedir/foo.txt","success":true}
-
-# upload and change filename
-$ curl -F file=@foo.txt -F filename=hi.txt localhost:8000/somedir
-{"destination":"somedir/hi.txt","success":true}
-```
-
-Upload zip file and unzip it (zip file will be delete when finished unzip)
-
-```
-$ curl -F file=@pkg.zip -F unzip=true localhost:8000/somedir
-{"success": true}
-```
-
-Note: `\/:*<>|` are not allowed in filenames.
-
-### Deploy with nginx
-Recommended configuration, assume your gohttpserver listening on `127.0.0.1:8200`
-
-```
+```nginx
 server {
-  listen 80;
-  server_name your-domain-name.com;
+  listen 443 ssl;
+  server_name files.example.com;
+
+  ssl_certificate     /etc/letsencrypt/live/files.example.com/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/files.example.com/privkey.pem;
 
   location / {
-    proxy_pass http://127.0.0.1:8200; # here need to change
+    proxy_pass http://127.0.0.1:8200;
     proxy_redirect off;
-    proxy_set_header  Host    $host;
-    proxy_set_header  X-Real-IP $remote_addr;
-    proxy_set_header  X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header  X-Forwarded-Proto $scheme;
 
-    client_max_body_size 0; # disable upload limit
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # 大文件上传必须的两条：
+    client_max_body_size 0;          # 0 = 不限；真正的上限交给 --max-upload-size
+    proxy_request_buffering off;     # 不要先把整个上传缓存到磁盘再转发
+
+    # 大文件下载/上传耗时长，别让代理超时把连接掐了
+    proxy_read_timeout  1h;
+    proxy_send_timeout  1h;
   }
 }
 ```
 
-gohttpserver should started with `--xheaders` argument when behide nginx.
-
-Refs: <http://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size>
-
-gohttpserver also support `--prefix` flag which will help to when meet `/` is occupied by other service. relative issue <https://github.com/codeskyblue/gohttpserver/issues/105>
-
-Usage example:
+挂在子路径下（例如 `https://files.example.com/foo/`）：
 
 ```bash
-# for gohttpserver
-$ gohttpserver --prefix /foo --addr :8200 --xheaders
+gohttpserver --prefix /foo --addr 127.0.0.1:8200 --xheaders
 ```
 
-**Nginx settigns**
-
-```
-server {
-  listen 80;
-  server_name your-domain-name.com;
-
+```nginx
   location /foo {
-    proxy_pass http://127.0.0.1:8200; # here need to change
-    proxy_redirect off;
-    proxy_set_header  Host    $host;
-    proxy_set_header  X-Real-IP $remote_addr;
-    proxy_set_header  X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header  X-Forwarded-Proto $scheme;
-
-    client_max_body_size 0; # disable upload limit
+    proxy_pass http://127.0.0.1:8200;
+    # 其余 proxy_set_header / client_max_body_size 同上
   }
+```
+
+注意 `proxy_pass` 后面**不要**加结尾的 `/`——服务端自己会剥掉 `--prefix`，
+nginx 再剥一次就对不上了。
+
+### caddy
+
+```caddyfile
+files.example.com {
+	reverse_proxy 127.0.0.1:8200 {
+		# Caddy 默认就会带上 X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host，
+		# 服务端记得加 --xheaders
+		transport http {
+			read_timeout 1h
+			write_timeout 1h
+		}
+	}
+
+	# Caddy 默认不缓冲请求体，大文件上传开箱即用，无需额外配置。
+	# 需要限制体积的话（一般交给 --max-upload-size 就行）：
+	# request_body {
+	# 	max_size 1GB
+	# }
 }
 ```
 
-## FAQ
-- [How to generate self signed certificate with openssl](http://stackoverflow.com/questions/10175812/how-to-create-a-self-signed-certificate-with-openssl)
+子路径版本：
 
-### How the query is formated
-The search query follows common format rules just like Google. Keywords are seperated with space(s), keywords with prefix `-` will be excluded in search results.
+```caddyfile
+files.example.com {
+	handle_path /foo/* {
+		# handle_path 会剥掉 /foo，所以服务端**不要**再加 --prefix
+		reverse_proxy 127.0.0.1:8200
+	}
+}
+```
 
-1. `hello world` means must contains `hello` and `world`
-1. `hello -world` means must contains `hello` but not contains `world`
+或者保留前缀（服务端加 `--prefix /foo`）：
 
-## Developer Guide
-Depdencies are managed by [govendor](https://github.com/kardianos/govendor)
+```caddyfile
+files.example.com {
+	handle /foo/* {
+		reverse_proxy 127.0.0.1:8200
+	}
+}
+```
 
-1. Build develop version. **assets** directory must exists
+### systemd
 
-  ```sh
-  $ go build
-  $ ./gohttpserver
-  ```
-2. Build single binary release
+```ini
+[Unit]
+Description=gohttpserver
+After=network.target
 
-  ```sh
-  $ go build
-  ```
+[Service]
+# 专用低权限账号，见「安全说明」
+User=ghs
+Group=ghs
+ExecStart=/usr/local/bin/gohttpserver --root /srv/pub --addr 127.0.0.1:8200 --xheaders
+Restart=on-failure
 
-Theme are defined in [assets/themes](assets/themes) directory. Now only two themes are available, "black" and "green".
+# 进程只需要读写 /srv/pub，其它地方一律只读
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/srv/pub
 
+[Install]
+WantedBy=multi-user.target
+```
 
-## Reference Web sites
+## 安全说明
 
-* Core lib Vue <https://vuejs.org.cn/>
-* Icon from <http://www.easyicon.net/558394-file_explorer_icon.html>
-* Code Highlight <https://craig.is/making/rainbows>
-* Markdown Parser <https://github.com/showdownjs/showdown>
-* Markdown CSS <https://github.com/sindresorhus/github-markdown-css>
-* Upload support <http://www.dropzonejs.com/>
-* ScrollUp <https://markgoodyear.com/2013/01/scrollup-jquery-plugin/>
-* Clipboard <https://clipboardjs.com/>
-* Underscore <http://underscorejs.org/>
+### 危险开关
 
-**Go Libraries**
+这几个开关会实实在在扩大攻击面，公网暴露时请逐个想清楚：
 
-* [vfsgen](https://github.com/shurcooL/vfsgen) Not using now
-* [go-bindata-assetfs](https://github.com/elazarl/go-bindata-assetfs) Not using now
-* <http://www.gorillatoolkit.org/pkg/handlers>
+| 开关 | 风险 |
+|---|---|
+| `--upload` | **默认没有任何鉴权**。不配 `--auth-type http` 或 `.ghs.yml` token 的话，任何访客都能往你的磁盘写文件。真要开，建议同时限制 `--max-upload-size` |
+| `--delete` | 任何访客都能删文件。root 目录本身删不掉，但里面的东西可以被清空 |
+| `--cors` | 允许指定来源的网页跨域读你的目录列表和文件内容。个人自用基本用不到，保持关闭 |
+| `--follow-symlinks` | 关掉了「符号链接不许逃出 root」的保护。如果 root 目录内容不完全由你控制（比如它就是上传目录），等价于任意文件读取 |
+| `--google-tracker-id` | 把你私有文件站的访问情况上报给第三方 |
+| `--plistproxy` | 把你的服务器 URL 和文件路径 POST 给第三方服务。上游默认指向的那个 heroku 实例早已停服 |
 
-## History
-The old version is hosted at <https://github.com/codeskyblue/gohttp>
+临时对外分享时，`--readonly` 是一键降权开关：上传和删除全关，且 `.ghs.yml`
+里的 token 规则也翻不回来。
+
+### 运行账号与目录
+
+**用独立的低权限系统账号跑，root 目录用 bind mount 限死。** 这一条不改代码就能
+拿到最大的安全收益：即使将来又冒出一个写文件类的漏洞，危害也从「写
+`~/.ssh/authorized_keys` 拿 shell」降到「污染分享目录」。
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin ghs
+sudo mkdir -p /srv/pub
+sudo chown ghs:ghs /srv/pub
+```
+
+不要让这个账号对自己的 home、`/etc`、systemd unit 目录有写权限。
+配合上面 systemd 单元里的 `ProtectSystem=strict` + `ReadWritePaths` 更稳。
+
+### 其它
+
+- 认证只有 **HTTP Basic Auth** 一种。它是明文传密码的，**必须**配 HTTPS
+  （自己 `--cert/--key`，或者交给反向代理）。需要 SSO 就在前面挂
+  oauth2-proxy 之类的东西
+- `.ghs.yml` 的 token 是长期有效的明文口令，写在服务器上；泄露了就换一个
+- 内网 / Tailscale 里跑是最省事的方案，能不暴露公网就别暴露
+- 上传的 HTML / SVG 不会在本站域名下被当作活动内容执行：非白名单类型一律
+  强制 `Content-Disposition: attachment`，另外带 `nosniff` 和 CSP
+
+## Docker
+
+```bash
+# 分享当前目录
+docker run -it --rm -p 8000:8000 -v "$PWD:/app/public" --name gohttpserver gohttpserver
+
+# 带 Basic Auth
+docker run -it --rm -p 8000:8000 -v "$PWD:/app/public" --name gohttpserver \
+  gohttpserver \
+  --auth-type http --auth-http alice:secret --auth-http bob:hunter2
+```
+
+容器里以 uid/gid `10001` 运行（非 root），挂载的目录要让这个 uid 可读；
+需要上传的话还得可写：
+
+```bash
+sudo chown -R 10001:10001 /srv/pub
+```
+
+自己构建：
+
+```bash
+# 本机架构
+docker build -t gohttpserver .
+
+# 多架构（不需要装 qemu：运行阶段没有任何 RUN，Go 自己交叉编译）
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t you/gohttpserver:latest --push .
+```
+
+前端资源已经 `go:embed` 进二进制，镜像里不需要 assets 目录。
+
+## 开发
+
+```bash
+go build ./...
+go vet ./...
+go test -race ./...
+
+# CI 里还会跑这两个
+go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
+golangci-lint run ./...
+```
+
+带版本信息的多平台构建见 [build.sh](build.sh)，正式发版走
+[.goreleaser.yml](.goreleaser.yml)（打 tag 触发）。
+
+主题定义在 [assets/themes](assets/themes)。前端目前还是 Vue 1.x + jQuery +
+Bootstrap 3 的老栈。
+
+## 已知限制
+
+- 搜索索引每 10 分钟对整个 root 做一次全量遍历；root 很大的话是持续的磁盘压力，
+  介意就加 `--no-index`
+- `.ghs.yml` 每次请求都会从当前目录逐层读到 root，没有缓存
+- 前端依赖是 2016 年前后的版本（jQuery 3.1、Bootstrap 3.3、Vue 1.0、
+  Underscore 1.8、moment 等），有已知 CVE，尚未升级
+- `--prefix` 下，ipa 安装页（`assets/ipa-install.html`）和
+  `assets/js/index.js` 里还有几处写死的 `/-/assets/`、`/-/ipa/link`、
+  `/-/sysinfo`，没带前缀，会 404
+- 上游 `/-/unzip/...`（从 zip 里直接取单个文件）的路由从来没注册过，
+  本 fork 已把对应的死代码删掉
 
 ## LICENSE
-This project is licensed under [MIT](LICENSE).
+
+[MIT](LICENSE)
