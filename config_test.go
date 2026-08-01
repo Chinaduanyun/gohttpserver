@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -322,5 +323,81 @@ func TestParseBasicAuthUsersAllowsEmptyPassword(t *testing.T) {
 	}
 	if len(users) != 1 || users["alice"] != "" {
 		t.Errorf("users = %v", users)
+	}
+}
+
+// multiBasicAuth replaced github.com/goji/httpauth; these tests pin the
+// behaviour that replacement has to keep.
+func TestMultiBasicAuth(t *testing.T) {
+	reached := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := multiBasicAuth(map[string]string{
+		"alice": "secret",
+		"bob":   "hunter2",
+	})(next)
+
+	for _, tc := range []struct {
+		name       string
+		setAuth    bool
+		user, pass string
+		wantStatus int
+	}{
+		{"correct credentials", true, "alice", "secret", http.StatusOK},
+		{"second user", true, "bob", "hunter2", http.StatusOK},
+		{"wrong password", true, "alice", "Secret", http.StatusUnauthorized},
+		{"empty password", true, "alice", "", http.StatusUnauthorized},
+		{"unknown user", true, "mallory", "secret", http.StatusUnauthorized},
+		{"empty user", true, "", "", http.StatusUnauthorized},
+		{"no Authorization header", false, "", "", http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reached = false
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if tc.setAuth {
+				req.SetBasicAuth(tc.user, tc.pass)
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+
+			if recorder.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d", recorder.Code, tc.wantStatus)
+			}
+			if want := tc.wantStatus == http.StatusOK; reached != want {
+				t.Errorf("next handler reached = %v, want %v", reached, want)
+			}
+			if tc.wantStatus == http.StatusUnauthorized {
+				if got := recorder.Header().Get("WWW-Authenticate"); got != `Basic realm="Restricted"` {
+					t.Errorf("WWW-Authenticate = %q, want %q", got, `Basic realm="Restricted"`)
+				}
+			}
+		})
+	}
+}
+
+// A malformed Authorization header must be rejected, not panic.
+func TestMultiBasicAuthMalformedHeader(t *testing.T) {
+	handler := multiBasicAuth(map[string]string{"alice": "secret"})(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("next handler must not be reached")
+		}))
+
+	for _, header := range []string{
+		"Bearer sometoken",
+		"Basic !!!not-base64!!!",
+		"Basic " + base64.StdEncoding.EncodeToString([]byte("no-colon-here")),
+		"",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: status = %d, want 401", header, recorder.Code)
+		}
 	}
 }

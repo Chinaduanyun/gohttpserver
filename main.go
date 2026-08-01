@@ -21,7 +21,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/goji/httpauth"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
 	"gopkg.in/yaml.v3"
@@ -407,19 +406,47 @@ func parseBasicAuthUsers(auths []string) (map[string]string, error) {
 	return userPassMap, nil
 }
 
+// basicAuthRealm is sent in the WWW-Authenticate challenge. Kept at the value
+// github.com/goji/httpauth was configured with, so saved browser credentials
+// keep working across the upgrade.
+const basicAuthRealm = "Restricted"
+
+// multiBasicAuth is HTTP Basic Auth against a user -> password map.
+//
+// It replaces github.com/goji/httpauth (unmaintained since 2016). That
+// dependency only ever provided the header plumbing anyway - the actual
+// comparison was already this function's AuthFunc.
+//
+// Passwords are compared as SHA-256 digests so that the memcmp always runs over
+// the same number of bytes regardless of password length, and an unknown user
+// is compared against a fixed decoy digest so that "no such user" and "wrong
+// password" cost the same.
 func multiBasicAuth(userPassMap map[string]string) func(http.Handler) http.Handler {
-	return httpauth.BasicAuth(httpauth.AuthOptions{
-		Realm: "Restricted",
-		AuthFunc: func(user, pass string, request *http.Request) bool {
-			password, ok := userPassMap[user]
-			if !ok {
-				return false
+	digests := make(map[string][sha256.Size]byte, len(userPassMap))
+	for user, pass := range userPassMap {
+		digests[user] = sha256.Sum256([]byte(pass))
+	}
+	decoy := sha256.Sum256([]byte("gohttpserver: no such user"))
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, hasAuth := r.BasicAuth()
+			want, known := digests[user]
+			if !known {
+				want = decoy
 			}
-			givenPass := sha256.Sum256([]byte(pass))
-			requiredPass := sha256.Sum256([]byte(password))
-			return subtle.ConstantTimeCompare(givenPass[:], requiredPass[:]) == 1
-		},
-	})
+			got := sha256.Sum256([]byte(pass))
+			// Both operands are evaluated before the branch on purpose: the
+			// comparison must happen even for an unknown user.
+			match := subtle.ConstantTimeCompare(got[:], want[:])
+			if hasAuth && known && match == 1 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf("Basic realm=%q", basicAuthRealm))
+			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		})
+	}
 }
 
 func main() {
