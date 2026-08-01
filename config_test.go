@@ -1,0 +1,279 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// The tests in this file pin down the YAML parsing behaviour, because the
+// project moved from the unmaintained github.com/go-yaml/yaml mirror to
+// gopkg.in/yaml.v3 and the two libraries do not agree on every detail
+// (field name matching, unknown keys, empty documents).
+
+// ---------------------------------------------------------------------------
+// .ghs.yml
+// ---------------------------------------------------------------------------
+
+func TestReadAccessConfParsesEveryField(t *testing.T) {
+	root := t.TempDir()
+	conf := `---
+upload: false
+delete: true
+users:
+- email: "legacy-field@example.com"
+  upload: true
+  delete: false
+  token: tok-a
+- upload: false
+  delete: true
+  token: tok-b
+accessTables:
+- regex: block\.file
+  allow: false
+- regex: visual\.file
+  allow: true
+`
+	if err := os.WriteFile(filepath.Join(root, YAMLCONF), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewHTTPStaticServer(root, true)
+	ac := s.readAccessConf(root)
+
+	if ac.Upload {
+		t.Error("upload should be false")
+	}
+	if !ac.Delete {
+		t.Error("delete should be true")
+	}
+	if len(ac.Users) != 2 {
+		t.Fatalf("users = %d, want 2 (an unknown `email` key must be ignored, not fatal)", len(ac.Users))
+	}
+	if ac.Users[0].Token != "tok-a" || !ac.Users[0].Upload || ac.Users[0].Delete {
+		t.Errorf("users[0] = %+v", ac.Users[0])
+	}
+	if ac.Users[1].Token != "tok-b" || ac.Users[1].Upload || !ac.Users[1].Delete {
+		t.Errorf("users[1] = %+v", ac.Users[1])
+	}
+
+	// accessTables is a camelCase key: yaml.v3 matches struct tags verbatim, so
+	// this is exactly the kind of thing that silently breaks on a library swap.
+	if len(ac.AccessTables) != 2 {
+		t.Fatalf("accessTables = %d, want 2", len(ac.AccessTables))
+	}
+	if ac.AccessTables[0].Regex != `block\.file` || ac.AccessTables[0].Allow {
+		t.Errorf("accessTables[0] = %+v", ac.AccessTables[0])
+	}
+	if !ac.canAccess("visual.file") {
+		t.Error("visual.file should be accessible")
+	}
+	if ac.canAccess("block.file") {
+		t.Error("block.file should be blocked")
+	}
+}
+
+func TestGhsConfUserTokenStillGrantsUpload(t *testing.T) {
+	root := t.TempDir()
+	conf := "upload: false\nusers:\n- upload: true\n  delete: true\n  token: tok-a\n"
+	if err := os.WriteFile(filepath.Join(root, YAMLCONF), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	// no token -> global rule (upload: false)
+	ctype, body := multipartBody(t, nil, "anon.txt", "x")
+	req := httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("anonymous upload = %d, want 403", rec.Code)
+	}
+
+	// with token -> per user rule
+	ctype, body = multipartBody(t, nil, "withtoken.txt", "x")
+	req = httptest.NewRequest(http.MethodPost, "/", body)
+	req.Header.Set("Content-Type", ctype)
+	req.Header.Set(uploadTokenHeader, "tok-a")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload with token = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// and delete, which uses the same rule
+	req = httptest.NewRequest(http.MethodDelete, "/withtoken.txt", nil)
+	req.Header.Set(uploadTokenHeader, "tok-a")
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete with token = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "withtoken.txt")); !os.IsNotExist(err) {
+		t.Error("file should have been deleted")
+	}
+}
+
+func TestAccessTablesHideFilesFromListing(t *testing.T) {
+	root := t.TempDir()
+	conf := "upload: true\ndelete: true\naccessTables:\n- regex: block\\.file\n  allow: false\n"
+	if err := os.WriteFile(filepath.Join(root, YAMLCONF), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"block.file", "visual.file"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewHTTPStaticServer(root, true)
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?json=true", nil))
+	var payload struct {
+		Files []struct {
+			Name string `json:"name"`
+		} `json:"files"`
+		Auth AuthInfo `json:"auth"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, f := range payload.Files {
+		seen[f.Name] = true
+	}
+	if seen["block.file"] {
+		t.Error("block.file must not be listed")
+	}
+	if !seen["visual.file"] {
+		t.Error("visual.file should be listed")
+	}
+	if !payload.Auth.Upload || !payload.Auth.Delete {
+		t.Errorf("auth = %+v, want both true", payload.Auth)
+	}
+}
+
+func TestReadAccessConfIsInheritedBySubdirectories(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, YAMLCONF), []byte("upload: true\ndelete: true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// A sub directory only overrides what it mentions.
+	if err := os.WriteFile(filepath.Join(sub, YAMLCONF), []byte("delete: false\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewHTTPStaticServer(root, true)
+	ac := s.readAccessConf(sub)
+	if !ac.Upload {
+		t.Error("sub dir should inherit upload: true from the parent")
+	}
+	if ac.Delete {
+		t.Error("sub dir should override delete to false")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// --conf <file>
+// ---------------------------------------------------------------------------
+
+func TestParseFlagsReadsConfigFile(t *testing.T) {
+	cfg, err := parseArgs([]string{"--conf", "testdata/config.yml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Addr != ":4000" {
+		t.Errorf("addr = %q, want \":4000\"", cfg.Addr)
+	}
+	if cfg.Title != "hello world" {
+		t.Errorf("title = %q", cfg.Title)
+	}
+	if cfg.Theme != "green" {
+		t.Errorf("theme = %q", cfg.Theme)
+	}
+	if !cfg.Debug || !cfg.XHeaders {
+		t.Errorf("debug/xheaders = %v/%v, want true/true", cfg.Debug, cfg.XHeaders)
+	}
+	// Untouched keys keep their built-in defaults.
+	if cfg.MaxUploadSize != "1GB" {
+		t.Errorf("max-upload-size = %q, want the default 1GB", cfg.MaxUploadSize)
+	}
+}
+
+func TestCommandLineWinsOverConfigFile(t *testing.T) {
+	cfg, err := parseArgs([]string{"--conf", "testdata/config.yml", "--theme", "black", "--addr", ":9999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Theme != "black" {
+		t.Errorf("theme = %q, want the command line value", cfg.Theme)
+	}
+	if cfg.Addr != ":9999" {
+		t.Errorf("addr = %q, want the command line value", cfg.Addr)
+	}
+	// ... while keys only present in the file still apply.
+	if cfg.Title != "hello world" {
+		t.Errorf("title = %q, want the config file value", cfg.Title)
+	}
+}
+
+func TestParseFlagsHyphenatedAndRepeatedFlags(t *testing.T) {
+	cfg, err := parseArgs([]string{
+		"--root", "testdata",
+		"--auth-type", "http",
+		"--auth-http", "a:1",
+		"--auth-http", "b:2",
+		"--deep-path-max-depth", "3",
+		"--max-upload-size", "10MB",
+		"--follow-symlinks",
+		"--readonly",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Root != "testdata" {
+		t.Errorf("root = %q", cfg.Root)
+	}
+	if cfg.Auth.Type != "http" {
+		t.Errorf("auth.type = %q", cfg.Auth.Type)
+	}
+	if len(cfg.Auth.HTTP) != 2 || cfg.Auth.HTTP[0] != "a:1" || cfg.Auth.HTTP[1] != "b:2" {
+		t.Errorf("auth.http = %v", cfg.Auth.HTTP)
+	}
+	if cfg.DeepPathMaxDepth != 3 {
+		t.Errorf("deep-path-max-depth = %d", cfg.DeepPathMaxDepth)
+	}
+	if cfg.MaxUploadSize != "10MB" {
+		t.Errorf("max-upload-size = %q", cfg.MaxUploadSize)
+	}
+	if !cfg.FollowSymlinks || !cfg.ReadOnly {
+		t.Errorf("follow-symlinks/readonly = %v/%v", cfg.FollowSymlinks, cfg.ReadOnly)
+	}
+}
+
+func TestParseFlagsShortFlags(t *testing.T) {
+	cfg, err := parseArgs([]string{"-r", "testdata", "-a", "127.0.0.1:1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Root != "testdata" || cfg.Addr != "127.0.0.1:1234" {
+		t.Errorf("root/addr = %q/%q", cfg.Root, cfg.Addr)
+	}
+}
+
+func TestParseFlagsRejectsUnknownFlagAndPositionalArgs(t *testing.T) {
+	if _, err := parseArgs([]string{"--no-such-flag"}); err == nil {
+		t.Error("an unknown flag should be an error")
+	}
+	if _, err := parseArgs([]string{"leftover"}); err == nil {
+		t.Error("positional arguments should be an error")
+	}
+}

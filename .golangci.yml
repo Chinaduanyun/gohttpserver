@@ -1,0 +1,41 @@
+# Deliberately small: this is a single-binary personal project, not a codebase
+# that needs 40 linters arguing about style.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - misspell
+    - unused
+
+  settings:
+    errcheck:
+      # Failing to write a response or to close a read-only file is not
+      # actionable here; everything else must be handled.
+      exclude-functions:
+        - (net/http.ResponseWriter).Write
+        - (*net/http.response).Write
+
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Table-driven tests fail loudly anyway; do not make them noisy.
+      - path: _test\.go
+        linters:
+          - errcheck
+
+formatters:
+  enable:
+    - gofmt
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

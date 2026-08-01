@@ -1,7 +1,6 @@
 ---
 upload: false
 users:
-- email: "user@example.com"
-  upload: true
+- upload: true
   delete: true
-  token: 123456
+  token: "123456"

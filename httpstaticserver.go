@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/ioutil"
 	"log"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,9 +21,9 @@ import (
 
 	"regexp"
 
-	"github.com/go-yaml/yaml"
 	"github.com/gorilla/mux"
 	"github.com/shogo82148/androidbinary/apk"
+	"gopkg.in/yaml.v3"
 )
 
 const YAMLCONF = ".ghs.yml"
@@ -120,10 +118,6 @@ func (s *HTTPStaticServer) getIndexes() []IndexFileItem {
 }
 
 func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
-	// if root == "" {
-	// 	root = "./"
-	// }
-	// root = filepath.ToSlash(root)
 	root = filepath.ToSlash(filepath.Clean(root))
 	if !strings.HasSuffix(root, "/") {
 		root = root + "/"
@@ -145,7 +139,9 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 		Theme:    "black",
 		m:        m,
 		bufPool: sync.Pool{
-			New: func() interface{} { return make([]byte, 32*1024) },
+			// A pointer, not a plain slice: putting a slice back into a
+			// sync.Pool allocates a fresh interface header every time.
+			New: func() any { b := make([]byte, 32*1024); return &b },
 		},
 		NoIndex: noIndex,
 	}
@@ -156,9 +152,10 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 			for {
 				startTime := time.Now()
 				log.Println("Started making search index")
-				s.makeIndex()
+				if err := s.makeIndex(); err != nil {
+					log.Printf("WARN: search index: %v", err)
+				}
 				log.Printf("Completed search index in %v", time.Since(startTime))
-				//time.Sleep(time.Second * 1)
 				time.Sleep(time.Minute * 10)
 			}
 		}()
@@ -184,7 +181,23 @@ func (s *HTTPStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Referrer-Policy", "no-referrer")
 	header.Set("X-Frame-Options", "DENY")
+
+	// --prefix is stripped once, here, so that every route below can be written
+	// against prefix free paths. Without this the internal routes
+	// (/-/video-player/, /-/ipa/plist/, /-/ipa/link/) never matched when the
+	// server was mounted on a sub path, and silently fell through to the file
+	// handler as if "-/video-player/x.mp4" were a file name.
+	if s.Prefix != "" {
+		http.StripPrefix(s.Prefix, s.m).ServeHTTP(w, r)
+		return
+	}
 	s.m.ServeHTTP(w, r)
+}
+
+// urlPath turns an internal, prefix free path into one a browser can request,
+// ie it puts --prefix back on.
+func (s *HTTPStaticServer) urlPath(path string) string {
+	return s.Prefix + "/" + strings.TrimPrefix(path, "/")
 }
 
 // inlineContentExts are the extensions we are willing to let the browser render
@@ -234,7 +247,7 @@ func (s *HTTPStaticServer) checkWithinRoot(path string) error {
 			}
 			return nil
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		parent := filepath.Dir(p)
@@ -277,18 +290,18 @@ func (s *HTTPStaticServer) relativeToRoot(path string) string {
 	return filepath.ToSlash(rel)
 }
 
-// Return real path with Seperator(/)
+// getRealPath maps the request path onto disk. The result uses "/" separators.
+//
+// ServeHTTP has already stripped --prefix, so the path is relative to the
+// served root. Clean() with a leading "/" collapses any "..", and safeRealPath
+// re-checks containment afterwards.
 func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 	path := mux.Vars(r)["path"]
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
 	path = filepath.Clean(path) // prevent .. for safe issues
-	relativePath, err := filepath.Rel(s.Prefix, path)
-	if err != nil {
-		relativePath = path
-	}
-	realPath := filepath.Join(s.Root, relativePath)
+	realPath := filepath.Join(s.Root, path)
 	return filepath.ToSlash(realPath)
 }
 
@@ -355,8 +368,8 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 
 	err := os.RemoveAll(realPath)
 	if err != nil {
-		pathErr, ok := err.(*os.PathError)
-		if ok {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
 			http.Error(w, pathErr.Op+" "+path+": "+pathErr.Err.Error(), 500)
 		} else {
 			http.Error(w, err.Error(), 500)
@@ -400,7 +413,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	file, header, err := req.FormFile("file")
 
-	if _, err := os.Stat(dirpath); os.IsNotExist(err) {
+	if _, err := os.Stat(dirpath); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(dirpath, 0755); err != nil {
 			log.Println("Create directory:", err)
 			http.Error(w, "Directory create "+err.Error(), http.StatusInternalServerError)
@@ -410,7 +423,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	if file == nil { // only mkdir
 		w.Header().Set("Content-Type", "application/json;charset=utf-8")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		writeJSON(w, map[string]any{
 			"success":     true,
 			"destination": s.relativeToRoot(dirpath),
 		})
@@ -424,7 +437,10 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	}
 	defer func() {
 		file.Close()
-		req.MultipartForm.RemoveAll() // Seen from go source code, req.MultipartForm not nil after call FormFile(..)
+		// Seen from go source code, req.MultipartForm not nil after call FormFile(..)
+		if err := req.MultipartForm.RemoveAll(); err != nil {
+			log.Printf("WARN: remove multipart temp files: %v", err)
+		}
 	}()
 
 	filename := req.FormValue("filename")
@@ -438,17 +454,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	dstPath := filepath.Join(dirpath, filename)
 
-	// Large file (>32MB) will store in tmp directory
-	// The quickest operation is call os.Move instead of os.Copy
-	// Note: it seems not working well, os.Rename might be failed
-
 	var copyErr error
-	// if osFile, ok := file.(*os.File); ok && fileExists(osFile.Name()) {
-	// 	tmpUploadPath := osFile.Name()
-	// 	osFile.Close() // Windows can not rename opened file
-	// 	log.Printf("Move %s -> %s", tmpUploadPath, dstPath)
-	// 	copyErr = os.Rename(tmpUploadPath, dstPath)
-	// } else {
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		log.Println("Create file:", err)
@@ -456,13 +462,10 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	// Note: very large size file might cause poor performance
-	// _, copyErr = io.Copy(dst, file)
-	buf := s.bufPool.Get().([]byte)
+	buf := s.bufPool.Get().(*[]byte)
 	defer s.bufPool.Put(buf)
-	_, copyErr = io.CopyBuffer(dst, file, buf)
+	_, copyErr = io.CopyBuffer(dst, file, *buf)
 	dst.Close()
-	// }
 	if copyErr != nil {
 		log.Println("Handle upload file:", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -478,26 +481,26 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		if err != nil {
 			message = err.Error()
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		writeJSON(w, map[string]any{
 			"success":     err == nil,
 			"description": message,
 		})
 		return
 	}
 
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, map[string]any{
 		"success":     true,
 		"destination": s.relativeToRoot(dstPath),
 	})
 }
 
 type FileJSONInfo struct {
-	Name    string      `json:"name"`
-	Type    string      `json:"type"`
-	Size    int64       `json:"size"`
-	Path    string      `json:"path"`
-	ModTime int64       `json:"mtime"`
-	Extra   interface{} `json:"extra,omitempty"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Size    int64  `json:"size"`
+	Path    string `json:"path"`
+	ModTime int64  `json:"mtime"`
+	Extra   any    `json:"extra,omitempty"`
 }
 
 // path should be absolute
@@ -511,11 +514,20 @@ func parseApkInfo(path string) (ai *ApkInfo) {
 	if err != nil {
 		return
 	}
+	defer apkf.Close() // the old androidbinary had no Close, so this used to leak
+
 	ai = &ApkInfo{}
 	ai.MainActivity, _ = apkf.MainActivity()
 	ai.PackageName = apkf.PackageName()
-	ai.Version.Code = apkf.Manifest().VersionCode
-	ai.Version.Name = apkf.Manifest().VersionName
+	// Since androidbinary v1 these are resource references rather than plain
+	// values; Int32()/String() resolve them (and report unresolvable ones).
+	manifest := apkf.Manifest()
+	if code, err := manifest.VersionCode.Int32(); err == nil {
+		ai.Version.Code = int(code)
+	}
+	if name, err := manifest.VersionName.String(); err == nil {
+		ai.Version.Name = name
+	}
 	return
 }
 
@@ -564,20 +576,6 @@ func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
 	CompressToZip(w, realPath, func(path string) bool {
 		return s.checkWithinRoot(path) != nil
 	})
-}
-
-func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	zipPath, path := vars["zip_path"], vars["path"]
-	ctype := mime.TypeByExtension(filepath.Ext(path))
-	if ctype != "" {
-		w.Header().Set("Content-Type", ctype)
-	}
-	err := ExtractFromZip(filepath.Join(s.Root, zipPath), path, w)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
 }
 
 func combineURL(r *http.Request, scheme, path string) *url.URL {
@@ -647,7 +645,9 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		Scheme: s.requestScheme(r),
 		Host:   r.Host,
 	}
-	data, err := generateDownloadPlist(baseURL, path, plinfo)
+	// The link has to go back through the reverse proxy, so it must carry
+	// --prefix.
+	data, err := generateDownloadPlist(baseURL, s.urlPath(path), plinfo)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -664,11 +664,11 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	var plistUrl string
 
 	if s.requestScheme(r) == "https" {
-		plistUrl = combineURL(r, "https", "/-/ipa/plist/"+path).String()
+		plistUrl = combineURL(r, "https", s.urlPath("-/ipa/plist/"+path)).String()
 	} else if s.PlistProxy != "" {
 		// Server-to-self fetch over plain http; the client facing scheme is
 		// already known to be http here.
-		httpPlistLink := "http://" + r.Host + "/-/ipa/plist/" + path
+		httpPlistLink := "http://" + r.Host + s.urlPath("-/ipa/plist/"+path)
 		url, err := s.genPlistLink(httpPlistLink)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -700,28 +700,20 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 	}
 	defer resp.Body.Close()
 
-	data, _ := ioutil.ReadAll(resp.Body)
+	data, _ := io.ReadAll(resp.Body)
 	retData, err := http.Post(pp, "text/xml", bytes.NewBuffer(data))
 	if err != nil {
 		return
 	}
 	defer retData.Body.Close()
 
-	jsonData, _ := ioutil.ReadAll(retData.Body)
+	jsonData, _ := io.ReadAll(retData.Body)
 	var ret map[string]string
 	if err = json.Unmarshal(jsonData, &ret); err != nil {
 		return
 	}
 	plistUrl = pp + "/" + ret["key"]
 	return
-}
-
-func (s *HTTPStaticServer) hFileOrDirectory(w http.ResponseWriter, r *http.Request) {
-	realPath, ok := s.safeRealPath(w, r)
-	if !ok {
-		return
-	}
-	http.ServeFile(w, r, realPath)
 }
 
 type HTTPFileInfo struct {
@@ -887,7 +879,7 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			results = results[:50]
 		}
 		for _, item := range results {
-			if !filepath.HasPrefix(item.Path, requestPath) {
+			if !pathHasPrefix(item.Path, requestPath) {
 				continue
 			}
 			if item.Info.Mode()&os.ModeSymlink != 0 {
@@ -898,20 +890,24 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			fileInfoMap[item.Path] = item.Info
 		}
 	} else {
-		infos, err := ioutil.ReadDir(realPath)
+		entries, err := os.ReadDir(realPath)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		for _, info := range infos {
+		for _, entry := range entries {
 			// Hide symlinks that leave the served root; otherwise the listing
 			// would advertise files the handlers will refuse to serve anyway.
-			if info.Mode()&os.ModeSymlink != 0 {
-				if err := s.checkWithinRoot(filepath.Join(realPath, info.Name())); err != nil {
+			if entry.Type()&os.ModeSymlink != 0 {
+				if err := s.checkWithinRoot(filepath.Join(realPath, entry.Name())); err != nil {
 					continue
 				}
 			}
-			fileInfoMap[filepath.Join(requestPath, info.Name())] = info
+			info, err := entry.Info()
+			if err != nil {
+				continue // raced with a concurrent delete
+			}
+			fileInfoMap[filepath.Join(requestPath, entry.Name())] = info
 		}
 	}
 
@@ -949,7 +945,7 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 		lrs = append(lrs, lr)
 	}
 
-	data, _ := json.Marshal(map[string]interface{}{
+	data, _ := json.Marshal(map[string]any{
 		"files": lrs,
 		"auth":  authInfo,
 	})
@@ -989,7 +985,7 @@ func (s *HTTPStaticServer) historyDirSize(dir string) int64 {
 
 	var size int64
 	for _, fitem := range s.getIndexes() {
-		if filepath.HasPrefix(fitem.Path, dir) {
+		if pathHasPrefix(fitem.Path, dir) {
 			size += fitem.Info.Size()
 		}
 	}
@@ -1045,9 +1041,9 @@ func (s *HTTPStaticServer) readAccessConf(realPath string) (ac AccessConf) {
 		realPath = filepath.Dir(realPath)
 	}
 	cfgFile := filepath.Join(realPath, YAMLCONF)
-	data, err := ioutil.ReadFile(cfgFile)
+	data, err := os.ReadFile(cfgFile)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
 		log.Printf("Err read .ghs.yml: %v", err)
@@ -1062,12 +1058,12 @@ func (s *HTTPStaticServer) readAccessConf(realPath string) (ac AccessConf) {
 func deepPath(basedir, name string, maxDepth int) string {
 	// loop max 5, incase of for loop not finished
 	for depth := 0; depth <= maxDepth; depth += 1 {
-		finfos, err := ioutil.ReadDir(filepath.Join(basedir, name))
-		if err != nil || len(finfos) != 1 {
+		entries, err := os.ReadDir(filepath.Join(basedir, name))
+		if err != nil || len(entries) != 1 {
 			break
 		}
-		if finfos[0].IsDir() {
-			name = filepath.ToSlash(filepath.Join(name, finfos[0].Name()))
+		if entries[0].IsDir() {
+			name = filepath.ToSlash(filepath.Join(name, entries[0].Name()))
 		} else {
 			break
 		}
@@ -1080,7 +1076,7 @@ func assetsContent(name string) string {
 	if err != nil {
 		panic(err)
 	}
-	data, err := ioutil.ReadAll(fd)
+	data, err := io.ReadAll(fd)
 	if err != nil {
 		panic(err)
 	}
@@ -1094,7 +1090,7 @@ var (
 
 func init() {
 	funcMap = template.FuncMap{
-		"title": strings.Title,
+		"title": titleCase,
 		"urlhash": func(path string) string {
 			httpFile, err := Assets.Open(path)
 			if err != nil {
@@ -1115,7 +1111,7 @@ var (
 	_tmpls   = make(map[string]*template.Template)
 )
 
-func renderHTML(w http.ResponseWriter, name string, v interface{}) {
+func renderHTML(w http.ResponseWriter, name string, v any) {
 	_tmplsMu.RLock()
 	t, ok := _tmpls[name]
 	_tmplsMu.RUnlock()
@@ -1125,18 +1121,28 @@ func renderHTML(w http.ResponseWriter, name string, v interface{}) {
 		_tmpls[name] = t
 		_tmplsMu.Unlock()
 	}
-	t.Execute(w, v)
+	if err := t.Execute(w, v); err != nil {
+		log.Printf("WARN: render %s: %v", name, err)
+	}
+}
+
+// writeJSON encodes v onto an already prepared response. An encoding failure
+// can only be reported to the log; the status line is long gone by then.
+func writeJSON(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("WARN: write json response: %v", err)
+	}
 }
 
 func checkFilename(name string) error {
 	if name == "" {
-		return errors.New("Name should not be empty")
+		return errors.New("name should not be empty")
 	}
 	if name == "." || name == ".." {
-		return errors.New("Name should not be \".\" or \"..\"")
+		return errors.New("name should not be \".\" or \"..\"")
 	}
 	if strings.ContainsAny(name, "\\/:*<>|") {
-		return errors.New("Name should not contains \\/:*<>|")
+		return errors.New("name should not contain \\/:*<>|")
 	}
 	return nil
 }
@@ -1149,7 +1155,7 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 	}
 	extension := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 
-	if _, err := os.Stat(realPath); os.IsNotExist(err) {
+	if _, err := os.Stat(realPath); errors.Is(err, os.ErrNotExist) {
 		http.Error(w, "File not found", http.StatusNotFound)
 		return
 	}
@@ -1159,9 +1165,9 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 	// Build the URL through net/url so that spaces, '#', '?' and non-ascii
 	// characters in the file name are escaped properly instead of being pasted
 	// in raw with fmt.Sprintf.
-	videoURL := combineURL(r, s.requestScheme(r), "/"+strings.TrimPrefix(path, "/")).String()
+	videoURL := combineURL(r, s.requestScheme(r), s.urlPath(path)).String()
 
-	renderHTML(w, "assets/video-player.html", map[string]interface{}{
+	renderHTML(w, "assets/video-player.html", map[string]any{
 		"FileName":  fileName,
 		"VideoURL":  videoURL,
 		"Extension": extension,
