@@ -96,6 +96,9 @@ type HTTPStaticServer struct {
 	NoIndex          bool
 	MaxUploadSize    int64 // 0 means unlimited
 	FollowSymlinks   bool
+	// XHeaders mirrors the --xheaders flag: only then are X-Forwarded-* headers
+	// trusted, because without a reverse proxy in front they are client input.
+	XHeaders bool
 	// RootReal is Root with all symlinks resolved; it is the reference used to
 	// decide whether a resolved request path escaped the served directory.
 	RootReal string
@@ -570,12 +573,50 @@ func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func combineURL(r *http.Request, path string) *url.URL {
+func combineURL(r *http.Request, scheme, path string) *url.URL {
 	return &url.URL{
-		Scheme: r.URL.Scheme,
+		Scheme: scheme,
 		Host:   r.Host,
 		Path:   path,
 	}
+}
+
+// requestScheme reports the scheme the *client* used, which is not the same as
+// the scheme this process is listening on. TLS is usually terminated by a
+// reverse proxy, so r.TLS is nil and r.URL.Scheme is empty even though the user
+// is on https - which is exactly why the ipa install link never worked behind a
+// proxy.
+//
+// X-Forwarded-Proto is only trusted when --xheaders was passed; otherwise it is
+// attacker controlled input and we fall back to r.TLS.
+func (s *HTTPStaticServer) requestScheme(r *http.Request) string {
+	if s.XHeaders {
+		for _, name := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme"} {
+			proto := r.Header.Get(name)
+			// May be a comma separated chain, the first entry is the client one.
+			if i := strings.Index(proto, ","); i >= 0 {
+				proto = proto[:i]
+			}
+			switch strings.ToLower(strings.TrimSpace(proto)) {
+			case "https":
+				return "https"
+			case "http":
+				return "http"
+			}
+		}
+		// handlers.ProxyHeaders may already have filled this in (it also reads
+		// the RFC7239 Forwarded header).
+		switch strings.ToLower(r.URL.Scheme) {
+		case "https":
+			return "https"
+		case "http":
+			return "http"
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
@@ -595,12 +636,8 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
 	baseURL := &url.URL{
-		Scheme: scheme,
+		Scheme: s.requestScheme(r),
 		Host:   r.Host,
 	}
 	data, err := generateDownloadPlist(baseURL, path, plinfo)
@@ -619,9 +656,11 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	}
 	var plistUrl string
 
-	if r.URL.Scheme == "https" {
-		plistUrl = combineURL(r, "/-/ipa/plist/"+path).String()
+	if s.requestScheme(r) == "https" {
+		plistUrl = combineURL(r, "https", "/-/ipa/plist/"+path).String()
 	} else if s.PlistProxy != "" {
+		// Server-to-self fetch over plain http; the client facing scheme is
+		// already known to be http here.
 		httpPlistLink := "http://" + r.Host + "/-/ipa/plist/" + path
 		url, err := s.genPlistLink(httpPlistLink)
 		if err != nil {
@@ -1094,11 +1133,10 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 
 	fileName := filepath.Base(path)
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	videoURL := fmt.Sprintf("%s://%s/%s", scheme, r.Host, path)
+	// Build the URL through net/url so that spaces, '#', '?' and non-ascii
+	// characters in the file name are escaped properly instead of being pasted
+	// in raw with fmt.Sprintf.
+	videoURL := combineURL(r, s.requestScheme(r), "/"+strings.TrimPrefix(path, "/")).String()
 
 	renderHTML(w, "assets/video-player.html", map[string]interface{}{
 		"FileName":  fileName,

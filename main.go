@@ -291,6 +291,7 @@ func main() {
 	ss.Delete = gcfg.Delete
 	ss.DeepPathMaxDepth = gcfg.DeepPathMaxDepth
 	ss.FollowSymlinks = gcfg.FollowSymlinks
+	ss.XHeaders = gcfg.XHeaders
 	if ss.FollowSymlinks {
 		log.Printf("WARN: --follow-symlinks is on, symlinks may expose files outside %s", strconv.Quote(ss.Root))
 	}

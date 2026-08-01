@@ -147,6 +147,16 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --cors https://app.example.com,https://other.example.com
   ```
 
+- When the server runs behind a TLS-terminating reverse proxy, pass
+  `--xheaders`. Only then are `X-Forwarded-Proto` / `X-Forwarded-For` trusted;
+  without a proxy in front they are plain client input. The ipa install link
+  and the video player need this to generate `https://` URLs, because the
+  process itself only ever sees a plain http connection from the proxy.
+
+  ```sh
+  $ gohttpserver --xheaders
+  ```
+
 - Symlinks pointing outside the root directory are **rejected by default**
   (`403`) and hidden from directory listings. The root directory itself may be
   a symlink. Pass `--follow-symlinks` to get the old (unsafe) behaviour back.
