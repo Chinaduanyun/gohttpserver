@@ -568,3 +568,90 @@ func TestAccessLogDefaultsToStatus200(t *testing.T) {
 		t.Errorf("a plain Write should be logged as 200, got %q", buf.String())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// unzip: file permissions
+// ---------------------------------------------------------------------------
+
+// effectiveUmask figures out what the process umask strips, so the assertions
+// below do not depend on the environment they run in.
+func effectiveUmask(t *testing.T) os.FileMode {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "probe")
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY, 0777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	info, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return 0777 &^ info.Mode().Perm()
+}
+
+func TestUnzipFilePermissions(t *testing.T) {
+	umask := effectiveUmask(t)
+
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "modes.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	add := func(name string, setMode bool, mode os.FileMode) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Store}
+		if setMode {
+			hdr.SetMode(mode)
+		} else {
+			// A unix created entry that records no permission bits at all,
+			// which is what some writers produce.
+			hdr.CreatorVersion = 3 << 8
+			hdr.ExternalAttrs = 0
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("plain.txt", true, 0644)
+	add("script.sh", true, 0777)
+	add("group-writable.txt", true, 0666)
+	add("readonly.txt", true, 0444)
+	add("nomode.txt", false, 0)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	dest := filepath.Join(dir, "out")
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unzipFile(zipPath, dest); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range map[string]os.FileMode{
+		"plain.txt": 0644,
+		// setuid/setgid/sticky and group/other write are always dropped
+		"script.sh":          0755,
+		"group-writable.txt": 0644,
+		"readonly.txt":       0444,
+		// no mode recorded at all -> a sane default, NOT owner-only 0600
+		"nomode.txt": 0644,
+	} {
+		info, err := os.Stat(filepath.Join(dest, name))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := info.Mode().Perm(); got != want&^umask {
+			t.Errorf("%s mode = %04o, want %04o", name, got, want&^umask)
+		}
+	}
+}
