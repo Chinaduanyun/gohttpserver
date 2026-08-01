@@ -5,41 +5,12 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"io/ioutil"
 	"net/url"
 	"path/filepath"
 	"regexp"
 
 	goplist "github.com/fork2fix/go-plist"
-	//goplist "github.com/DHowett/go-plist"
 )
-
-func parseIpaIcon(path string) (data []byte, err error) {
-	iconPattern := regexp.MustCompile(`(?i)^Payload/[^/]*/icon\.png$`)
-	r, err := zip.OpenReader(path)
-	if err != nil {
-		return
-	}
-	defer r.Close()
-
-	var zfile *zip.File
-	for _, file := range r.File {
-		if iconPattern.MatchString(file.Name) {
-			zfile = file
-			break
-		}
-	}
-	if zfile == nil {
-		err = errors.New("icon.png file not found")
-		return
-	}
-	plreader, err := zfile.Open()
-	if err != nil {
-		return
-	}
-	defer plreader.Close()
-	return ioutil.ReadAll(plreader)
-}
 
 func parseIPA(path string) (plinfo *plistBundle, err error) {
 	plistre := regexp.MustCompile(`^Payload/[^/]*/Info\.plist$`)
@@ -118,16 +89,6 @@ func generateDownloadPlist(baseURL *url.URL, ipaPath string, plinfo *plistBundle
 		Kind: "software-package",
 		URL:  ipaUrl,
 	})
-
-	iconFiles := plinfo.CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconFiles
-	if iconFiles != nil && len(iconFiles) > 0 {
-		baseURL.Path = "/-/unzip/" + ipaPath + "/-/**/" + iconFiles[0] + ".png"
-		imgUrl := baseURL.String()
-		item.Assets = append(item.Assets, &plAsset{
-			Kind: "display-image",
-			URL:  imgUrl,
-		})
-	}
 
 	item.Metadata.Kind = "software"
 

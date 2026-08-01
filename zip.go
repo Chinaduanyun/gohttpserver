@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 
-	dkignore "github.com/codeskyblue/dockerignore"
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
@@ -109,41 +108,6 @@ func CompressToZip(w http.ResponseWriter, rootDir string, skip func(path string)
 		}
 		return zw.Add(zipPath, path)
 	})
-}
-
-func ExtractFromZip(zipFile, path string, w io.Writer) (err error) {
-	cf, err := zip.OpenReader(zipFile)
-	if err != nil {
-		return
-	}
-	defer cf.Close()
-
-	rd := ioutil.NopCloser(bytes.NewBufferString(path))
-	patterns, err := dkignore.ReadIgnore(rd)
-	if err != nil {
-		return
-	}
-
-	for _, file := range cf.File {
-		matched, _ := dkignore.Matches(file.Name, patterns)
-		if !matched {
-			continue
-		}
-		if file.FileInfo().IsDir() || file.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		rc, er := file.Open()
-		if er != nil {
-			err = er
-			return
-		}
-		// Bound the amount streamed out so a zip bomb cannot be used to make the
-		// server generate an unbounded response.
-		_, err = io.Copy(w, io.LimitReader(rc, maxUnzipTotalSize))
-		rc.Close()
-		return
-	}
-	return fmt.Errorf("File %s not found", strconv.Quote(path))
 }
 
 const (

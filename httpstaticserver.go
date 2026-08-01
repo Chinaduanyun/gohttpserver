@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/ioutil"
 	"log"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -120,10 +119,6 @@ func (s *HTTPStaticServer) getIndexes() []IndexFileItem {
 }
 
 func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
-	// if root == "" {
-	// 	root = "./"
-	// }
-	// root = filepath.ToSlash(root)
 	root = filepath.ToSlash(filepath.Clean(root))
 	if !strings.HasSuffix(root, "/") {
 		root = root + "/"
@@ -158,7 +153,6 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 				log.Println("Started making search index")
 				s.makeIndex()
 				log.Printf("Completed search index in %v", time.Since(startTime))
-				//time.Sleep(time.Second * 1)
 				time.Sleep(time.Minute * 10)
 			}
 		}()
@@ -438,17 +432,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	dstPath := filepath.Join(dirpath, filename)
 
-	// Large file (>32MB) will store in tmp directory
-	// The quickest operation is call os.Move instead of os.Copy
-	// Note: it seems not working well, os.Rename might be failed
-
 	var copyErr error
-	// if osFile, ok := file.(*os.File); ok && fileExists(osFile.Name()) {
-	// 	tmpUploadPath := osFile.Name()
-	// 	osFile.Close() // Windows can not rename opened file
-	// 	log.Printf("Move %s -> %s", tmpUploadPath, dstPath)
-	// 	copyErr = os.Rename(tmpUploadPath, dstPath)
-	// } else {
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		log.Println("Create file:", err)
@@ -456,13 +440,10 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	// Note: very large size file might cause poor performance
-	// _, copyErr = io.Copy(dst, file)
 	buf := s.bufPool.Get().([]byte)
 	defer s.bufPool.Put(buf)
 	_, copyErr = io.CopyBuffer(dst, file, buf)
 	dst.Close()
-	// }
 	if copyErr != nil {
 		log.Println("Handle upload file:", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -564,20 +545,6 @@ func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
 	CompressToZip(w, realPath, func(path string) bool {
 		return s.checkWithinRoot(path) != nil
 	})
-}
-
-func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	zipPath, path := vars["zip_path"], vars["path"]
-	ctype := mime.TypeByExtension(filepath.Ext(path))
-	if ctype != "" {
-		w.Header().Set("Content-Type", ctype)
-	}
-	err := ExtractFromZip(filepath.Join(s.Root, zipPath), path, w)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
 }
 
 func combineURL(r *http.Request, scheme, path string) *url.URL {
@@ -714,14 +681,6 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 	}
 	plistUrl = pp + "/" + ret["key"]
 	return
-}
-
-func (s *HTTPStaticServer) hFileOrDirectory(w http.ResponseWriter, r *http.Request) {
-	realPath, ok := s.safeRealPath(w, r)
-	if !ok {
-		return
-	}
-	http.ServeFile(w, r, realPath)
 }
 
 type HTTPFileInfo struct {
