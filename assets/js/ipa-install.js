@@ -7,7 +7,25 @@
   'use strict';
 
   var ua = navigator.userAgent || '';
-  var plistLink = document.body.dataset.plistLink || '';
+  var plistLink = withPrefix(document.body.dataset.plistLink || '');
+
+  /* This page lives at  <prefix>/-/ipa/link/<path>, and the matching manifest is
+   * at  <prefix>/-/ipa/plist/<path>. The URL the server puts in the data
+   * attribute is built without the prefix, so under --prefix it would 404.
+   * Only a same-host /-/ipa/plist/ URL is rewritten - a third party plistproxy
+   * URL is left exactly as the server produced it. */
+  function withPrefix(link) {
+    var route = '/-/ipa/link/';
+    var at = location.pathname.indexOf(route);
+    if (at <= 0) { return link; }               // no prefix in play
+    var prefix = location.pathname.slice(0, at);
+    var url;
+    try { url = new URL(link, location.href); } catch (e) { return link; }
+    if (url.host !== location.host) { return link; }
+    if (url.pathname.indexOf('/-/ipa/plist/') !== 0) { return link; }
+    url.pathname = prefix + url.pathname;
+    return url.toString();
+  }
 
   function show(id) {
     var node = document.getElementById(id);

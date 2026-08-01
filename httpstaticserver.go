@@ -688,6 +688,9 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	log.Println("PlistURL:", plistUrl)
 	renderHTML(w, "assets/ipa-install.html", map[string]string{
+		// Prefix is needed so that the page can load its own assets when the
+		// server is mounted below a sub path (--prefix /files).
+		"Prefix":    s.Prefix,
 		"Name":      filepath.Base(path),
 		"PlistLink": plistUrl,
 	})
@@ -1167,6 +1170,8 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 	videoURL := combineURL(r, s.requestScheme(r), "/"+strings.TrimPrefix(path, "/")).String()
 
 	renderHTML(w, "assets/video-player.html", map[string]interface{}{
+		// Same as above: without Prefix the page's own css/js 404 under --prefix.
+		"Prefix":    s.Prefix,
 		"FileName":  fileName,
 		"VideoURL":  videoURL,
 		"Extension": extension,

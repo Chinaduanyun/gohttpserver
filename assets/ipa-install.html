@@ -6,11 +6,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>[[.Name]] install</title>
-  <link rel="shortcut icon" type="image/png" href="/-/assets/favicon.png">
-  <link rel="stylesheet" href="/-/assets/css/ipa-install.css">
+  <link rel="shortcut icon" type="image/png" href="[[.Prefix]]/-/assets/favicon.png">
+  <link rel="stylesheet" href="[[.Prefix]]/-/assets/css/ipa-install.css">
   <!-- The plist URL is handed over as a data attribute so that the script can
        stay in an external file (no inline script => no CSP 'unsafe-inline'). -->
-  <script defer src="/-/assets/js/ipa-install.js"></script>
+  <script defer src="[[.Prefix]]/-/assets/js/ipa-install.js"></script>
 </head>
 
 <body data-plist-link="[[.PlistLink]]">
@@ -18,7 +18,7 @@
     <h1>[[.Name]]</h1>
 
     <div id="wechat" hidden>
-      <img src="/-/assets/imgs/wx.png" alt="Open the menu in the top right corner and choose Open in Safari">
+      <img src="[[.Prefix]]/-/assets/imgs/wx.png" alt="Open the menu in the top right corner and choose Open in Safari">
     </div>
 
     <p id="safari" hidden>
