@@ -519,6 +519,22 @@ func main() {
 	}
 	log.SetFlags(log.Lshortfile | log.LstdFlags)
 
+	// Validate the auth configuration up front: a typo here has to fail before
+	// the server starts announcing itself, not turn into a wall of 401s.
+	var basicAuthUsers map[string]string
+	switch gcfg.Auth.Type {
+	case "":
+		// no authentication
+	case "http":
+		basicAuthUsers, err = parseBasicAuthUsers(gcfg.Auth.HTTP)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("http basic auth enabled for %d user(s)", len(basicAuthUsers))
+	default:
+		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
+	}
+
 	// make sure prefix matches: ^/.*[^/]$
 	gcfg.Prefix = fixPrefix(gcfg.Prefix)
 	if gcfg.Prefix != "" {
@@ -578,19 +594,9 @@ func main() {
 		hdlr = corsMiddleware(origins)(hdlr)
 	}
 
-	// HTTP Basic Authentication
-	switch gcfg.Auth.Type {
-	case "":
-		// no authentication
-	case "http":
-		users, err := parseBasicAuthUsers(gcfg.Auth.HTTP)
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("http basic auth enabled for %d user(s)", len(users))
-		hdlr = multiBasicAuth(users)(hdlr)
-	default:
-		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
+	// HTTP Basic Authentication (already validated above)
+	if basicAuthUsers != nil {
+		hdlr = multiBasicAuth(basicAuthUsers)(hdlr)
 	}
 
 	if gcfg.XHeaders {
