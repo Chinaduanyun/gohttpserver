@@ -51,6 +51,7 @@ type Configure struct {
 	DeepPathMaxDepth int    `yaml:"deep-path-max-depth"`
 	NoIndex          bool   `yaml:"no-index"`
 	MaxUploadSize    string `yaml:"max-upload-size"`
+	CORS             string `yaml:"cors"`
 }
 
 const (
@@ -135,6 +136,7 @@ func parseFlags() error {
 	kingpin.Flag("deep-path-max-depth", "set to -1 to not combine dirs").IntVar(&gcfg.DeepPathMaxDepth)
 	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
 	kingpin.Flag("max-upload-size", "max size of a single upload request, eg 1GB, 500MB; 0 means unlimited").StringVar(&gcfg.MaxUploadSize)
+	kingpin.Flag("cors", "comma separated list of allowed CORS origins, eg https://a.com,https://b.com; empty (default) disables CORS entirely").StringVar(&gcfg.CORS)
 
 	kingpin.Parse() // first parse conf
 
@@ -162,17 +164,43 @@ func fixPrefix(prefix string) string {
 	return prefix
 }
 
-func cors(next http.Handler) http.Handler {
-	// access control and CORS middleware
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		if r.Method == "OPTIONS" {
-			return
+// parseCORSOrigins turns "https://a.example, https://b.example" into a set.
+func parseCORSOrigins(s string) []string {
+	origins := make([]string, 0)
+	for _, o := range strings.Split(s, ",") {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			origins = append(origins, o)
 		}
-		next.ServeHTTP(w, r)
-	})
+	}
+	return origins
+}
+
+// corsMiddleware only ever answers origins that were explicitly allowed on the
+// command line. It must be installed *inside* the authentication middleware so
+// that preflight OPTIONS requests are authenticated like everything else.
+func corsMiddleware(origins []string) func(http.Handler) http.Handler {
+	allowed := make(map[string]bool, len(origins))
+	for _, o := range origins {
+		allowed[o] = true
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" && allowed[origin] {
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Upload-Token")
+				w.Header().Set("Access-Control-Max-Age", "600")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func multiBasicAuth(auths []string) func(http.Handler) http.Handler {
@@ -249,6 +277,13 @@ func main() {
 
 	hdlr = accesslog.NewLoggingHandler(hdlr, logger)
 
+	// CORS is off unless origins were explicitly configured, and it is wrapped
+	// *inside* the auth middleware below so that OPTIONS is authenticated too.
+	if origins := parseCORSOrigins(gcfg.CORS); len(origins) > 0 {
+		log.Printf("CORS enabled for origins: %v", origins)
+		hdlr = corsMiddleware(origins)(hdlr)
+	}
+
 	// HTTP Basic Authentication
 	switch gcfg.Auth.Type {
 	case "":
@@ -258,9 +293,6 @@ func main() {
 	default:
 		log.Fatalf("unsupported --auth-type %s, only \"http\" (basic auth) is supported", strconv.Quote(gcfg.Auth.Type))
 	}
-
-	// CORS
-	hdlr = cors(hdlr)
 
 	if gcfg.XHeaders {
 		hdlr = handlers.ProxyHeaders(hdlr)

@@ -139,6 +139,14 @@ $ docker build -t codeskyblue/gohttpserver -f docker/Dockerfile .
   $ gohttpserver --upload --max-upload-size 200MB
   ```
 
+- CORS is **disabled by default**. Pass a comma separated allow-list to turn it
+  on; `*` wildcards are not supported on purpose. When enabled, preflight
+  `OPTIONS` requests go through HTTP basic auth like every other request.
+
+  ```sh
+  $ gohttpserver --cors https://app.example.com,https://other.example.com
+  ```
+
 The HTTP server sets `ReadHeaderTimeout` (10s, against Slowloris),
 `IdleTimeout` (120s) and `MaxHeaderBytes` (1MiB). It deliberately does **not**
 set `ReadTimeout`/`WriteTimeout`, because those would abort long running
