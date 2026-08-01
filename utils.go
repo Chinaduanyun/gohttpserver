@@ -87,6 +87,25 @@ func cleanPath(path string) string {
 	return filepath.ToSlash(filepath.Clean(path))
 }
 
+// isPathWithin reports whether path is root itself or lives inside root.
+// Both arguments should be cleaned (and ideally absolute) paths.
+func isPathWithin(path, root string) bool {
+	path = filepath.Clean(path)
+	root = filepath.Clean(root)
+	if path == root {
+		return true
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// filepath.Rel on windows may return a path with the other separator
+	return !strings.HasPrefix(filepath.ToSlash(rel), "../")
+}
+
 func isFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
