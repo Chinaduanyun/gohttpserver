@@ -4,4 +4,4 @@ title: "hello world"
 theme: green
 debug: true
 xheaders: true
-cors: true
+# cors: "https://app.example.com"   # empty/absent disables CORS entirely

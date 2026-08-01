@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regexp"
@@ -44,9 +46,41 @@ type IndexFileItem struct {
 	Info os.FileInfo
 }
 
+// dirSizeCacheTTL bounds how long a computed directory size stays valid.
+// Without it the cache was never invalidated (stale forever) and never pruned
+// (unbounded memory growth).
+const dirSizeCacheTTL = 5 * time.Minute
+
+type dirSizeEntry struct {
+	size     int64
+	cachedAt time.Time
+}
+
 type Directory struct {
-	size  map[string]int64
+	size  map[string]dirSizeEntry
 	mutex *sync.RWMutex
+}
+
+func (d *Directory) get(dir string) (int64, bool) {
+	d.mutex.RLock()
+	entry, ok := d.size[dir]
+	d.mutex.RUnlock()
+	if !ok || time.Since(entry.cachedAt) > dirSizeCacheTTL {
+		return 0, false
+	}
+	return entry.size, true
+}
+
+func (d *Directory) set(dir string, size int64) {
+	d.mutex.Lock()
+	d.size[dir] = dirSizeEntry{size: size, cachedAt: time.Now()}
+	d.mutex.Unlock()
+}
+
+func (d *Directory) clear() {
+	d.mutex.Lock()
+	d.size = make(map[string]dirSizeEntry)
+	d.mutex.Unlock()
 }
 
 type HTTPStaticServer struct {
@@ -58,13 +92,31 @@ type HTTPStaticServer struct {
 	Theme            string
 	PlistProxy       string
 	GoogleTrackerID  string
-	AuthType         string
 	DeepPathMaxDepth int
 	NoIndex          bool
+	MaxUploadSize    int64 // 0 means unlimited
+	FollowSymlinks   bool
+	// ReadOnly forces upload and delete off, overriding both the command line
+	// flags and any .ghs.yml in the tree.
+	ReadOnly bool
+	// XHeaders mirrors the --xheaders flag: only then are X-Forwarded-* headers
+	// trusted, because without a reverse proxy in front they are client input.
+	XHeaders bool
+	// RootReal is Root with all symlinks resolved; it is the reference used to
+	// decide whether a resolved request path escaped the served directory.
+	RootReal string
 
-	indexes []IndexFileItem
+	// indexes holds []IndexFileItem. The background indexer replaces the whole
+	// slice every 10 minutes while handlers read it, so access goes through
+	// atomic.Value instead of a plain field (this used to be a data race).
+	indexes atomic.Value
 	m       *mux.Router
 	bufPool sync.Pool // use sync.Pool caching buf to reduce gc ratio
+}
+
+func (s *HTTPStaticServer) getIndexes() []IndexFileItem {
+	indexes, _ := s.indexes.Load().([]IndexFileItem)
+	return indexes
 }
 
 func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
@@ -77,11 +129,21 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 		root = root + "/"
 	}
 	log.Printf("root path: %s\n", root)
+
+	// The root itself is allowed to be a symlink; resolve it once so that
+	// containment checks compare like with like.
+	rootReal, err := filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
+		log.Printf("WARN: cannot resolve root %s: %v", strconv.Quote(root), err)
+		rootReal = filepath.Clean(root)
+	}
+
 	m := mux.NewRouter()
 	s := &HTTPStaticServer{
-		Root:  root,
-		Theme: "black",
-		m:     m,
+		Root:     root,
+		RootReal: rootReal,
+		Theme:    "black",
+		m:        m,
 		bufPool: sync.Pool{
 			New: func() interface{} { return make([]byte, 32*1024) },
 		},
@@ -115,8 +177,104 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 
 func (s *HTTPStaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Defense-in-depth for uploaded content and README previews.
-	w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+	header := w.Header()
+	header.Set("Content-Security-Policy", contentSecurityPolicy)
+	// Without nosniff a browser may sniff an uploaded file as HTML/SVG and run
+	// it as active content in this origin.
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("X-Frame-Options", "DENY")
 	s.m.ServeHTTP(w, r)
+}
+
+// inlineContentExts are the extensions we are willing to let the browser render
+// in place. Everything else is forced to download, so that an uploaded .html,
+// .svg or .xml can never execute in this origin.
+//
+// Note the deliberate omissions: .html/.htm/.xhtml/.svg/.xml/.xsl are active
+// content, and .js/.css would be pointless to preview anyway.
+var inlineContentExts = map[string]bool{
+	// images (svg excluded on purpose: it can carry scripts)
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".bmp": true, ".ico": true, ".avif": true, ".tiff": true,
+	// video / audio - the built-in player streams these from their raw URL,
+	// an attachment disposition would break playback
+	".mp4": true, ".webm": true, ".ogv": true, ".mov": true, ".m4v": true,
+	".mkv": true, ".avi": true,
+	".mp3": true, ".wav": true, ".ogg": true, ".oga": true, ".m4a": true,
+	".flac": true, ".aac": true,
+	// plain text
+	".txt": true, ".md": true, ".log": true,
+	// pdf renders in the browser's sandboxed viewer
+	".pdf": true,
+}
+
+func shouldServeInline(name string) bool {
+	return inlineContentExts[strings.ToLower(filepath.Ext(name))]
+}
+
+var errOutsideRoot = errors.New("resolved path is outside of the server root")
+
+// checkWithinRoot resolves every symlink component of path and verifies the
+// result still lives inside the (itself symlink-resolved) server root.
+//
+// If path does not exist yet (upload / mkdir targets), the deepest existing
+// ancestor is checked instead - that is enough, because a non-existing leaf
+// cannot be a symlink.
+func (s *HTTPStaticServer) checkWithinRoot(path string) error {
+	if s.FollowSymlinks {
+		return nil
+	}
+	p := filepath.Clean(path)
+	for {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			if !isPathWithin(resolved, s.RootReal) {
+				return errOutsideRoot
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return errOutsideRoot
+		}
+		p = parent
+	}
+}
+
+// safeRealPath is the single entry point every handler must use instead of
+// getRealPath. It returns ok=false (and has already written a 403) when the
+// request resolves outside the server root through a symlink.
+func (s *HTTPStaticServer) safeRealPath(w http.ResponseWriter, r *http.Request) (string, bool) {
+	realPath := s.getRealPath(r)
+	// Lexical containment check, always on (even with --follow-symlinks).
+	// It also covers the --prefix case: filepath.Rel(prefix, path) can produce
+	// a "../.." result when the request path does not actually start with the
+	// prefix, which would otherwise escape the root.
+	if !isPathWithin(realPath, s.Root) {
+		log.Printf("reject path %s: outside of root", strconv.Quote(realPath))
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return "", false
+	}
+	if err := s.checkWithinRoot(realPath); err != nil {
+		log.Printf("reject path %s: %v", strconv.Quote(realPath), err)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return "", false
+	}
+	return realPath, true
+}
+
+// relativeToRoot turns an on-disk path into a path relative to the served root,
+// so that responses never disclose the server's directory layout.
+func (s *HTTPStaticServer) relativeToRoot(path string) string {
+	rel, err := filepath.Rel(s.Root, path)
+	if err != nil {
+		return filepath.Base(path)
+	}
+	return filepath.ToSlash(rel)
 }
 
 // Return real path with Seperator(/)
@@ -136,7 +294,16 @@ func (s *HTTPStaticServer) getRealPath(r *http.Request) string {
 
 func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
+	// Guard .ghs.yml here, before dispatching: the old check only covered the
+	// raw download branch, so `?op=info` could still probe its existence/size.
+	if filepath.Base(realPath) == YAMLCONF && !s.readAccessConf(realPath).Delete {
+		http.Error(w, "Security warning, not allowed to read", http.StatusForbidden)
+		return
+	}
 	if r.FormValue("json") == "true" {
 		s.hJSONList(w, r)
 		return
@@ -159,14 +326,8 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		renderHTML(w, "assets/index.html", s)
 	} else {
-		if filepath.Base(path) == YAMLCONF {
-			auth := s.readAccessConf(realPath)
-			if !auth.Delete {
-				http.Error(w, "Security warning, not allowed to read", http.StatusForbidden)
-				return
-			}
-		}
-		if r.FormValue("download") == "true" {
+		// Force a download unless the type is explicitly safe to render inline.
+		if r.FormValue("download") == "true" || !shouldServeInline(path) {
 			w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(filepath.Base(path)))
 		}
 		http.ServeFile(w, r, realPath)
@@ -175,15 +336,23 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	path := mux.Vars(req)["path"]
-	realPath := s.getRealPath(req)
-	// path = filepath.Clean(path) // for safe reason, prevent path contain ..
+	realPath, ok := s.safeRealPath(w, req)
+	if !ok {
+		return
+	}
+	// Never allow wiping the served directory itself: a single DELETE / used to
+	// empty the whole root.
+	if filepath.Clean(realPath) == filepath.Clean(s.Root) {
+		http.Error(w, "Delete forbidden: cannot delete the root directory", http.StatusForbidden)
+		return
+	}
+
 	auth := s.readAccessConf(realPath)
 	if !auth.canDelete(req) {
 		http.Error(w, "Delete forbidden", http.StatusForbidden)
 		return
 	}
 
-	// TODO: path safe check
 	err := os.RemoveAll(realPath)
 	if err != nil {
 		pathErr, ok := err.(*os.PathError)
@@ -197,8 +366,30 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	w.Write([]byte("Success"))
 }
 
+// uploadMaxMemory mirrors net/http's defaultMaxMemory: how much of a multipart
+// body is buffered in RAM before spilling to temp files.
+const uploadMaxMemory = 32 << 20
+
 func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Request) {
-	dirpath := s.getRealPath(req)
+	dirpath, ok := s.safeRealPath(w, req)
+	if !ok {
+		return
+	}
+
+	if s.MaxUploadSize > 0 {
+		req.Body = http.MaxBytesReader(w, req.Body, s.MaxUploadSize)
+	}
+	// Parse the body up front so that an oversized upload is reported as a clean
+	// 413 instead of surfacing later as a confusing 403 (empty token) or 500.
+	if err := req.ParseMultipartForm(uploadMaxMemory); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, fmt.Sprintf("Upload too large, max %d bytes", s.MaxUploadSize), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// Any other error (most commonly ErrNotMultipart for a plain mkdir POST)
+		// is handled by the normal flow below.
+	}
 
 	// check auth
 	auth := s.readAccessConf(dirpath)
@@ -210,7 +401,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	file, header, err := req.FormFile("file")
 
 	if _, err := os.Stat(dirpath); os.IsNotExist(err) {
-		if err := os.MkdirAll(dirpath, os.ModePerm); err != nil {
+		if err := os.MkdirAll(dirpath, 0755); err != nil {
 			log.Println("Create directory:", err)
 			http.Error(w, "Directory create "+err.Error(), http.StatusInternalServerError)
 			return
@@ -221,7 +412,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		w.Header().Set("Content-Type", "application/json;charset=utf-8")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"success":     true,
-			"destination": dirpath,
+			"destination": s.relativeToRoot(dirpath),
 		})
 		return
 	}
@@ -258,7 +449,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 	// 	log.Printf("Move %s -> %s", tmpUploadPath, dstPath)
 	// 	copyErr = os.Rename(tmpUploadPath, dstPath)
 	// } else {
-	dst, err := os.Create(dstPath)
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		log.Println("Create file:", err)
 		http.Error(w, "File create "+err.Error(), http.StatusInternalServerError)
@@ -296,7 +487,7 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":     true,
-		"destination": dstPath,
+		"destination": s.relativeToRoot(dstPath),
 	})
 }
 
@@ -330,7 +521,10 @@ func parseApkInfo(path string) (ai *ApkInfo) {
 
 func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	relPath := s.getRealPath(r)
+	relPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 
 	fi, err := os.Stat(relPath)
 	if err != nil {
@@ -361,7 +555,15 @@ func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
-	CompressToZip(w, s.getRealPath(r))
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
+	// An escaping symlink inside the tree would otherwise be archived as a
+	// symlink entry whose "content" is the outside target path.
+	CompressToZip(w, realPath, func(path string) bool {
+		return s.checkWithinRoot(path) != nil
+	})
 }
 
 func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
@@ -378,12 +580,50 @@ func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func combineURL(r *http.Request, path string) *url.URL {
+func combineURL(r *http.Request, scheme, path string) *url.URL {
 	return &url.URL{
-		Scheme: r.URL.Scheme,
+		Scheme: scheme,
 		Host:   r.Host,
 		Path:   path,
 	}
+}
+
+// requestScheme reports the scheme the *client* used, which is not the same as
+// the scheme this process is listening on. TLS is usually terminated by a
+// reverse proxy, so r.TLS is nil and r.URL.Scheme is empty even though the user
+// is on https - which is exactly why the ipa install link never worked behind a
+// proxy.
+//
+// X-Forwarded-Proto is only trusted when --xheaders was passed; otherwise it is
+// attacker controlled input and we fall back to r.TLS.
+func (s *HTTPStaticServer) requestScheme(r *http.Request) string {
+	if s.XHeaders {
+		for _, name := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme"} {
+			proto := r.Header.Get(name)
+			// May be a comma separated chain, the first entry is the client one.
+			if i := strings.Index(proto, ","); i >= 0 {
+				proto = proto[:i]
+			}
+			switch strings.ToLower(strings.TrimSpace(proto)) {
+			case "https":
+				return "https"
+			case "http":
+				return "http"
+			}
+		}
+		// handlers.ProxyHeaders may already have filled this in (it also reads
+		// the RFC7239 Forwarded header).
+		switch strings.ToLower(r.URL.Scheme) {
+		case "https":
+			return "https"
+		case "http":
+			return "http"
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
@@ -393,19 +633,18 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		path = path[0:len(path)-6] + ".ipa"
 	}
 
-	relPath := s.getRealPath(r)
+	relPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	plinfo, err := parseIPA(relPath)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
 	baseURL := &url.URL{
-		Scheme: scheme,
+		Scheme: s.requestScheme(r),
 		Host:   r.Host,
 	}
 	data, err := generateDownloadPlist(baseURL, path, plinfo)
@@ -419,11 +658,16 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
+	if _, ok := s.safeRealPath(w, r); !ok {
+		return
+	}
 	var plistUrl string
 
-	if r.URL.Scheme == "https" {
-		plistUrl = combineURL(r, "/-/ipa/plist/"+path).String()
+	if s.requestScheme(r) == "https" {
+		plistUrl = combineURL(r, "https", "/-/ipa/plist/"+path).String()
 	} else if s.PlistProxy != "" {
+		// Server-to-self fetch over plain http; the client facing scheme is
+		// already known to be http here.
 		httpPlistLink := "http://" + r.Host + "/-/ipa/plist/" + path
 		url, err := s.genPlistLink(httpPlistLink)
 		if err != nil {
@@ -448,7 +692,7 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 	// Maybe need a proxy, a little slowly now.
 	pp := s.PlistProxy
 	if pp == "" {
-		pp = defaultPlistProxy
+		return "", errors.New("plist proxy is not configured")
 	}
 	resp, err := http.Get(httpPlistLink)
 	if err != nil {
@@ -473,7 +717,11 @@ func (s *HTTPStaticServer) genPlistLink(httpPlistLink string) (plistUrl string, 
 }
 
 func (s *HTTPStaticServer) hFileOrDirectory(w http.ResponseWriter, r *http.Request) {
-	http.ServeFile(w, r, s.getRealPath(r))
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
+	http.ServeFile(w, r, realPath)
 }
 
 type HTTPFileInfo struct {
@@ -489,30 +737,81 @@ type AccessTable struct {
 	Allow bool   `yaml:"allow"`
 }
 
+// UserControl is a per-token override of the directory level upload/delete
+// permissions. Every field is json:"-": this struct is server side
+// configuration read from .ghs.yml and must never reach a client.
 type UserControl struct {
-	Email string
-	// Access bool
-	Upload bool
-	Delete bool
-	Token  string
+	Upload bool   `yaml:"upload" json:"-"`
+	Delete bool   `yaml:"delete" json:"-"`
+	Token  string `yaml:"token" json:"-"`
+}
+
+// uploadTokenHeader is the preferred way to pass an upload/delete token.
+const uploadTokenHeader = "X-Upload-Token"
+
+// requestToken extracts the upload/delete token from the request.
+//
+// The token is read from the X-Upload-Token header first, then from the request
+// *body* form (r.PostFormValue only looks at the body, never at the query
+// string). Query string tokens are deliberately not accepted anymore: the
+// access log prints the request URI, so a ?token=... would leak into log files,
+// browser history and Referer headers.
+func requestToken(r *http.Request) string {
+	if token := r.Header.Get(uploadTokenHeader); token != "" {
+		return token
+	}
+	return r.PostFormValue("token")
 }
 
 type AccessConf struct {
 	Upload       bool          `yaml:"upload" json:"upload"`
 	Delete       bool          `yaml:"delete" json:"delete"`
-	Users        []UserControl `yaml:"users" json:"users"`
-	AccessTables []AccessTable `yaml:"accessTables"`
+	Users        []UserControl `yaml:"users" json:"-"`
+	AccessTables []AccessTable `yaml:"accessTables" json:"-"`
+	// ReadOnly comes from --readonly only. yaml:"-" makes sure a .ghs.yml can
+	// never turn it off again.
+	ReadOnly bool `yaml:"-" json:"-"`
 }
 
-var reCache = make(map[string]*regexp.Regexp)
+// AuthInfo is the only authorization information ever sent to the browser:
+// whether *this* request is allowed to upload / delete. The rules themselves
+// (tokens included) stay on the server.
+type AuthInfo struct {
+	Upload bool `json:"upload"`
+	Delete bool `json:"delete"`
+}
+
+// reCache memoizes compiled .ghs.yml accessTables regexes. It is read and
+// written from every request goroutine, so it needs a lock: an unsynchronized
+// map write is a "concurrent map writes" fatal error that kills the process.
+var (
+	reCacheMu sync.RWMutex
+	reCache   = make(map[string]*regexp.Regexp)
+)
+
+// cachedRegexp compiles expr at most once. A nil result means "wrong format",
+// which is cached too so that a broken config is not recompiled every request.
+func cachedRegexp(expr string) *regexp.Regexp {
+	reCacheMu.RLock()
+	pattern, ok := reCache[expr]
+	reCacheMu.RUnlock()
+	if ok {
+		return pattern
+	}
+
+	pattern, err := regexp.Compile(expr)
+	if err != nil {
+		pattern = nil
+	}
+	reCacheMu.Lock()
+	reCache[expr] = pattern
+	reCacheMu.Unlock()
+	return pattern
+}
 
 func (c *AccessConf) canAccess(fileName string) bool {
 	for _, table := range c.AccessTables {
-		pattern, ok := reCache[table.Regex]
-		if !ok {
-			pattern, _ = regexp.Compile(table.Regex)
-			reCache[table.Regex] = pattern
-		}
+		pattern := cachedRegexp(table.Regex)
 		// skip wrong format regex
 		if pattern == nil {
 			continue
@@ -524,63 +823,59 @@ func (c *AccessConf) canAccess(fileName string) bool {
 	return true
 }
 
-func (c *AccessConf) canDelete(r *http.Request) bool {
-	session, err := store.Get(r, defaultSessionName)
-	if err != nil {
-		return c.Delete
+// findUserByToken returns the .ghs.yml user rule matching token, if any.
+func (c *AccessConf) findUserByToken(token string) *UserControl {
+	if token == "" {
+		return nil
 	}
-	val := session.Values["user"]
-	if val == nil {
-		return c.Delete
-	}
-	userInfo := val.(*UserInfo)
-	for _, rule := range c.Users {
-		if rule.Email == userInfo.Email {
-			return rule.Delete
+	for i := range c.Users {
+		rule := &c.Users[i]
+		if rule.Token == "" {
+			continue
 		}
+		if subtle.ConstantTimeCompare([]byte(rule.Token), []byte(token)) == 1 {
+			return rule
+		}
+	}
+	return nil
+}
+
+func (c *AccessConf) canDelete(r *http.Request) bool {
+	if c.ReadOnly {
+		return false
+	}
+	if rule := c.findUserByToken(requestToken(r)); rule != nil {
+		return rule.Delete
 	}
 	return c.Delete
 }
 
 func (c *AccessConf) canUploadByToken(token string) bool {
-	for _, rule := range c.Users {
-		if rule.Token == token {
-			return rule.Upload
-		}
+	if c.ReadOnly {
+		return false
+	}
+	if rule := c.findUserByToken(token); rule != nil {
+		return rule.Upload
 	}
 	return c.Upload
 }
 
 func (c *AccessConf) canUpload(r *http.Request) bool {
-	token := r.FormValue("token")
-	if token != "" {
-		return c.canUploadByToken(token)
-	}
-	session, err := store.Get(r, defaultSessionName)
-	if err != nil {
-		return c.Upload
-	}
-	val := session.Values["user"]
-	if val == nil {
-		return c.Upload
-	}
-	userInfo := val.(*UserInfo)
-
-	for _, rule := range c.Users {
-		if rule.Email == userInfo.Email {
-			return rule.Upload
-		}
-	}
-	return c.Upload
+	return c.canUploadByToken(requestToken(r))
 }
 
 func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	requestPath := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	search := r.FormValue("search")
 	auth := s.readAccessConf(realPath)
-	auth.Upload = auth.canUpload(r)
-	auth.Delete = auth.canDelete(r)
+	authInfo := AuthInfo{
+		Upload: auth.canUpload(r),
+		Delete: auth.canDelete(r),
+	}
 	maxDepth := s.DeepPathMaxDepth
 
 	// path string -> info os.FileInfo
@@ -592,9 +887,15 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			results = results[:50]
 		}
 		for _, item := range results {
-			if filepath.HasPrefix(item.Path, requestPath) {
-				fileInfoMap[item.Path] = item.Info
+			if !filepath.HasPrefix(item.Path, requestPath) {
+				continue
 			}
+			if item.Info.Mode()&os.ModeSymlink != 0 {
+				if err := s.checkWithinRoot(filepath.Join(s.Root, item.Path)); err != nil {
+					continue
+				}
+			}
+			fileInfoMap[item.Path] = item.Info
 		}
 	} else {
 		infos, err := ioutil.ReadDir(realPath)
@@ -603,6 +904,13 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, info := range infos {
+			// Hide symlinks that leave the served root; otherwise the listing
+			// would advertise files the handlers will refuse to serve anyway.
+			if info.Mode()&os.ModeSymlink != 0 {
+				if err := s.checkWithinRoot(filepath.Join(realPath, info.Name())); err != nil {
+					continue
+				}
+			}
 			fileInfoMap[filepath.Join(requestPath, info.Name())] = info
 		}
 	}
@@ -610,6 +918,9 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	// turn file list -> json
 	lrs := make([]HTTPFileInfo, 0)
 	for path, info := range fileInfoMap {
+		if info.Name() == YAMLCONF { // never advertise the access config
+			continue
+		}
 		if !auth.canAccess(info.Name()) {
 			continue
 		}
@@ -640,13 +951,13 @@ func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 
 	data, _ := json.Marshal(map[string]interface{}{
 		"files": lrs,
-		"auth":  auth,
+		"auth":  authInfo,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
 
-var dirInfoSize = Directory{size: make(map[string]int64), mutex: &sync.RWMutex{}}
+var dirInfoSize = Directory{size: make(map[string]dirSizeEntry), mutex: &sync.RWMutex{}}
 
 func (s *HTTPStaticServer) makeIndex() error {
 	var indexes = make([]IndexFileItem, 0)
@@ -665,35 +976,31 @@ func (s *HTTPStaticServer) makeIndex() error {
 		indexes = append(indexes, IndexFileItem{path, info})
 		return nil
 	})
-	s.indexes = indexes
+	s.indexes.Store(indexes)
+	// Sizes computed from the previous index are stale now.
+	dirInfoSize.clear()
 	return err
 }
 
 func (s *HTTPStaticServer) historyDirSize(dir string) int64 {
-	dirInfoSize.mutex.RLock()
-	size, ok := dirInfoSize.size[dir]
-	dirInfoSize.mutex.RUnlock()
-
-	if ok {
+	if size, ok := dirInfoSize.get(dir); ok {
 		return size
 	}
 
-	for _, fitem := range s.indexes {
+	var size int64
+	for _, fitem := range s.getIndexes() {
 		if filepath.HasPrefix(fitem.Path, dir) {
 			size += fitem.Info.Size()
 		}
 	}
 
-	dirInfoSize.mutex.Lock()
-	dirInfoSize.size[dir] = size
-	dirInfoSize.mutex.Unlock()
-
+	dirInfoSize.set(dir, size)
 	return size
 }
 
 func (s *HTTPStaticServer) findIndex(text string) []IndexFileItem {
 	ret := make([]IndexFileItem, 0)
-	for _, item := range s.indexes {
+	for _, item := range s.getIndexes() {
 		ok := true
 		// search algorithm, space for AND
 		for _, keyword := range strings.Fields(text) {
@@ -719,8 +1026,9 @@ func (s *HTTPStaticServer) findIndex(text string) []IndexFileItem {
 
 func (s *HTTPStaticServer) defaultAccessConf() AccessConf {
 	return AccessConf{
-		Upload: s.Upload,
-		Delete: s.Delete,
+		Upload:   s.Upload && !s.ReadOnly,
+		Delete:   s.Delete && !s.ReadOnly,
+		ReadOnly: s.ReadOnly,
 	}
 }
 
@@ -801,21 +1109,32 @@ func init() {
 	}
 }
 
+// _tmpls is filled lazily from request goroutines, so it needs a lock too.
 var (
-	_tmpls = make(map[string]*template.Template)
+	_tmplsMu sync.RWMutex
+	_tmpls   = make(map[string]*template.Template)
 )
 
 func renderHTML(w http.ResponseWriter, name string, v interface{}) {
-	if t, ok := _tmpls[name]; ok {
-		t.Execute(w, v)
-		return
+	_tmplsMu.RLock()
+	t, ok := _tmpls[name]
+	_tmplsMu.RUnlock()
+	if !ok {
+		t = template.Must(template.New(name).Funcs(funcMap).Delims("[[", "]]").Parse(assetsContent(name)))
+		_tmplsMu.Lock()
+		_tmpls[name] = t
+		_tmplsMu.Unlock()
 	}
-	t := template.Must(template.New(name).Funcs(funcMap).Delims("[[", "]]").Parse(assetsContent(name)))
-	_tmpls[name] = t
 	t.Execute(w, v)
 }
 
 func checkFilename(name string) error {
+	if name == "" {
+		return errors.New("Name should not be empty")
+	}
+	if name == "." || name == ".." {
+		return errors.New("Name should not be \".\" or \"..\"")
+	}
 	if strings.ContainsAny(name, "\\/:*<>|") {
 		return errors.New("Name should not contains \\/:*<>|")
 	}
@@ -824,7 +1143,10 @@ func checkFilename(name string) error {
 
 func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
-	realPath := s.getRealPath(r)
+	realPath, ok := s.safeRealPath(w, r)
+	if !ok {
+		return
+	}
 	extension := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 
 	if _, err := os.Stat(realPath); os.IsNotExist(err) {
@@ -834,11 +1156,10 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 
 	fileName := filepath.Base(path)
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	videoURL := fmt.Sprintf("%s://%s/%s", scheme, r.Host, path)
+	// Build the URL through net/url so that spaces, '#', '?' and non-ascii
+	// characters in the file name are escaped properly instead of being pasted
+	// in raw with fmt.Sprintf.
+	videoURL := combineURL(r, s.requestScheme(r), "/"+strings.TrimPrefix(path, "/")).String()
 
 	renderHTML(w, "assets/video-player.html", map[string]interface{}{
 		"FileName":  fileName,
