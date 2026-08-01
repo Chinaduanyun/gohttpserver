@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -616,9 +617,21 @@ type UserControl struct {
 	Token  string `yaml:"token" json:"-"`
 }
 
+// uploadTokenHeader is the preferred way to pass an upload/delete token.
+const uploadTokenHeader = "X-Upload-Token"
+
 // requestToken extracts the upload/delete token from the request.
+//
+// The token is read from the X-Upload-Token header first, then from the request
+// *body* form (r.PostFormValue only looks at the body, never at the query
+// string). Query string tokens are deliberately not accepted anymore: the
+// access log prints the request URI, so a ?token=... would leak into log files,
+// browser history and Referer headers.
 func requestToken(r *http.Request) string {
-	return r.FormValue("token")
+	if token := r.Header.Get(uploadTokenHeader); token != "" {
+		return token
+	}
+	return r.PostFormValue("token")
 }
 
 type AccessConf struct {
@@ -666,7 +679,7 @@ func (c *AccessConf) findUserByToken(token string) *UserControl {
 		if rule.Token == "" {
 			continue
 		}
-		if rule.Token == token {
+		if subtle.ConstantTimeCompare([]byte(rule.Token), []byte(token)) == 1 {
 			return rule
 		}
 	}

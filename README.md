@@ -229,7 +229,11 @@ For example, upload a file named `foo.txt` to directory `somedir`
 ```sh
 $ curl -F file=@foo.txt localhost:8000/somedir
 {"destination":"somedir/foo.txt","success":true}
-# upload with token
+# upload with token (preferred: pass it in the X-Upload-Token header, so it
+# never ends up in the access log, browser history or Referer headers)
+$ curl -F file=@foo.txt -H "X-Upload-Token: 12312jlkjafs" localhost:8000/somedir
+{"destination":"somedir/foo.txt","success":true}
+# a form *body* field still works; a ?token=... query parameter does NOT
 $ curl -F file=@foo.txt -F token=12312jlkjafs localhost:8000/somedir
 {"destination":"somedir/foo.txt","success":true}
 

@@ -67,8 +67,44 @@ const (
 
 type httpLogger struct{}
 
+// sensitiveQueryParams are redacted before a request URI reaches the log file.
+var sensitiveQueryParams = map[string]bool{
+	"token": true,
+}
+
+// sanitizeURI strips secrets out of a request URI before logging it.
+func sanitizeURI(uri string) string {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return "<unparsable-uri>"
+	}
+	if u.RawQuery == "" {
+		return u.Path
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		// Cannot tell what is in there, drop the whole query string.
+		return u.Path + "?<unparsable-query>"
+	}
+	redacted := false
+	for k := range q {
+		if sensitiveQueryParams[strings.ToLower(k)] {
+			q.Set(k, "REDACTED")
+			redacted = true
+		}
+	}
+	if !redacted {
+		return uri
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func (l httpLogger) Log(record accesslog.LogRecord) {
-	log.Printf("%s - %s %d %s", record.Ip, record.Method, record.Status, record.Uri)
+	// record.Ip comes from r.RemoteAddr; when --xheaders is on,
+	// handlers.ProxyHeaders has already rewritten it to the real client IP
+	// taken from X-Forwarded-For / X-Real-IP.
+	log.Printf("%s - %s %d %s", record.Ip, record.Method, record.Status, sanitizeURI(record.Uri))
 }
 
 var (
