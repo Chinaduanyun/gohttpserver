@@ -94,7 +94,6 @@ type HTTPStaticServer struct {
 	Title            string
 	Theme            string
 	PlistProxy       string
-	GoogleTrackerID  string
 	DeepPathMaxDepth int
 	NoIndex          bool
 	MaxUploadSize    int64 // 0 means unlimited
